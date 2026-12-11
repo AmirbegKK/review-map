@@ -128,6 +128,30 @@ def test_batch_preserves_edits_and_skips_discarded_drafts(live_review, browser_p
     expect(editor).to_have_value("Ещё не готово")
 
 
+def test_batch_status_does_not_claim_a_concurrent_send_failed(live_review, browser_page):
+    expect = pytest.importorskip("playwright.sync_api").expect
+    review, url = live_review
+    page = browser_page
+    page.goto(url)
+    source = page.locator("#source")
+    for n in (2, 3):
+        source.get_by_role("button", name=f"Обсудить строку {n}, Стало").click()
+        source.get_by_role("textbox").fill(f"Строка {n}")
+    path = "**/api/messages"
+    held = []
+    page.route(path, lambda route: held.append(route))
+    with page.expect_request(path):
+        page.get_by_role("button", name="Отправить черновики").click()
+    with page.expect_request(path):
+        source.get_by_role("textbox").press("Enter")
+    held[0].continue_()
+    notice = page.locator("#notice")
+    expect(notice).to_have_text("Групповая отправка завершена. Ревью остаётся открытым.")
+    held[1].continue_()
+    expect(page.get_by_role("button", name="Завершить ревью")).to_be_enabled()
+    assert [m["text"] for m in review.discussion.read()["messages"]] == ["Строка 2", "Строка 3"]
+
+
 @pytest.mark.parametrize("retry_text", ["Первая версия", "Дополненная версия"])
 def test_late_receipt_only_acknowledges_the_version_being_sent(
     live_review, browser_page, retry_text

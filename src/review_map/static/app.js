@@ -828,8 +828,7 @@ async function submit(outcome) {
   try {
     if (outcome === "drafts") {
       await notes.sendBatch();
-      notice(notes.unsent.length ? "Изменённые и новые черновики не отправлены. Ревью остаётся открытым."
-        : "Отправка завершена. Ревью остаётся открытым.");
+      notice("Групповая отправка завершена. Ревью остаётся открытым.");
       return;
     }
     await request("submit", {
