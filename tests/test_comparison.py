@@ -63,15 +63,18 @@ def test_same_coordinates_for_control_characters_and_final_line_ending():
 
 
 def test_unchanged_repeated_tail_and_patch_round_trip(tmp_path):
-    body = "    check()\n" * 800
+    body = "    check()\n" * 1200
     head = LineComparison("old\n" + body, "new\n" + body)
     assert head.focus("new", 400, 400)["mode"] == "context"
     assert head.unified("a/file", "b/file").count("check()") == 3
 
     old = "before\n" + body + "final"
     new = "first\nsecond\n" + body + "конец\n"
-    diff = LineComparison(old, new).unified("a/file", "b/file")
+    comparison = LineComparison(old, new)
+    assert comparison.focus("new", 400, 400)["mode"] == "context"
+    diff = comparison.unified("a/file", "b/file")
     assert diff.count("\n@@") == 2
+    assert "+    check()" not in comparison.unified("a/file", "b/file", full=True)
     (tmp_path / "file").write_text(old)
     subprocess.run(["git", "apply", "-"], input=diff.encode(), cwd=tmp_path, check=True)
     assert (tmp_path / "file").read_bytes() == new.encode()

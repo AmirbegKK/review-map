@@ -10,15 +10,12 @@ from functools import cached_property
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
+from . import ReviewError
 from .comparison import LineComparison
 
 MAX_FILE_BYTES = 512 * 1024
 MAX_CAPTURE_BYTES = 8 * 1024 * 1024
 MAX_CHANGED_FILES = 300
-
-
-class ReviewError(ValueError):
-    """An invalid review request that can be corrected by the caller."""
 
 
 @dataclass(frozen=True)
@@ -95,10 +92,11 @@ class Git:
         self.root = location.resolve()
         self.root = Path(os.fsdecode(self.run("rev-parse", "--show-toplevel").rstrip(b"\n")))
 
-    def run(self, *args: str) -> bytes:
+    def run(self, *args: str, data: bytes | None = None) -> bytes:
         try:
             result = subprocess.run(
                 ["git", "-C", str(self.root), *args],
+                input=data,
                 capture_output=True,
                 check=True,
                 timeout=10,
@@ -133,6 +131,21 @@ class Git:
             return Source(None, size, "symlink")
         return Source.from_bytes(self.run("cat-file", "blob", oid))
 
+    def worktree_text(self, path: str, data: bytes) -> Source:
+        source = Source.from_bytes(data)
+        if source.text is None or b"\r\n" not in data:
+            return source
+        # Ask Git whether EOL conversion applies here. CRLF can also be literal
+        # repository content. Never invoke a repository's custom clean filter.
+        attr = self.run("check-attr", "-z", "filter", "--", path).split(b"\0")[2]
+        if attr not in {b"unspecified", b"unset"}:
+            return source
+        normalized = data.replace(b"\r\n", b"\n")
+        git_blob = self.run("hash-object", f"--path={path}", "--stdin", data=data)
+        if git_blob == self.run("hash-object", "--no-filters", "--stdin", data=normalized):
+            return Source(normalized.decode(), source.size)
+        return source
+
     def worktree_source(self, path: str) -> Source | None:
         file = self.root / path
         try:
@@ -155,7 +168,7 @@ class Git:
                 data = stream.read(MAX_FILE_BYTES + 1)
             if len(data) > MAX_FILE_BYTES:
                 return Source(None, len(data), "file exceeds 512 KiB")
-            return Source.from_bytes(data)
+            return self.worktree_text(path, data)
         except (FileNotFoundError, NotADirectoryError):
             return None
         except (OSError, RuntimeError):
