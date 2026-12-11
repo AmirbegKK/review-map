@@ -68,20 +68,21 @@ class LineNotes {
   }
 
   ingest(messages) {
-    let added = false;
+    let changed = false;
     for (const message of messages) {
-      if (this.messages.has(message.id)) continue;
-      this.messages.set(message.id, message);
       const k = this.key(message.anchor);
-      if (message.role === "agent") this.collapsed.delete(k);
       const draft = this.drafts.get(k);
       if (draft?.id === message.id && draft.text.trim() === message.text && draft.kind === message.kind) {
         this.drafts.delete(k);
         for (const [scope, a] of this.active) if (a.key === k) this.active.delete(scope);
+        changed = true;
       }
-      added = true;
+      if (this.messages.has(message.id)) continue;
+      this.messages.set(message.id, message);
+      if (message.role === "agent") this.collapsed.delete(k);
+      changed = true;
     }
-    return added;
+    return changed;
   }
 
   async watch() {
@@ -158,12 +159,13 @@ class LineNotes {
       }
     }
     const previous = this.active.get(root.id);
+    const previousDraft = this.drafts.get(previous?.key);
+    if (previousDraft) previousDraft.extending = false;
     if (!this.drafts.has(key)) {
-      const draft = extend && previous && this.drafts.get(previous.key);
-      const carry = draft && !draft.sending;
+      const carry = extend && previousDraft && !previousDraft.sending;
       this.drafts.set(key, {
         anchor, key, quote, id: crypto.randomUUID().replaceAll("-", ""), point_id: root.dataset.point || null,
-        text: carry ? draft.text : "", kind: carry ? draft.kind : "question",
+        text: carry ? previousDraft.text : "", kind: carry ? previousDraft.kind : "question",
       });
       if (carry) this.drafts.delete(previous.key);
     }
@@ -190,7 +192,7 @@ class LineNotes {
       this.refresh();
       return;
     }
-    const extend = (shift || a?.extending) && a?.anchor.path === root.dataset.notePath && a.anchor.side === side;
+    const extend = (shift || this.drafts.get(a?.key)?.extending) && a?.anchor.path === root.dataset.notePath && a.anchor.side === side;
     if (!extend) {
       const anchored = [...this.unsent, ...this.messages.values()].filter(({anchor}) =>
         anchor.path === root.dataset.notePath && anchor.side === side && anchor.end_line === n);
@@ -287,8 +289,9 @@ class LineNotes {
     for (const t of entries.values()) {
       const a = t.anchor, pin = this.findPin(root, a.side, a.end_line);
       if (!pin) continue;
-      if (t.messages.length || this.drafts.get(t.key)?.text) pin.classList.add("has-note");
-      const editing = active?.key === t.key && this.drafts.has(t.key) && !this.finished;
+      const draft = this.drafts.get(t.key);
+      if (t.messages.length || draft?.text) pin.classList.add("has-note");
+      const editing = active?.key === t.key && draft && !this.finished;
       if (editing) {
         pin.classList.add("selected-pin");
         for (let i = a.start_line; i <= a.end_line; i++) {
@@ -331,7 +334,8 @@ class LineNotes {
         }));
       }
       const foot = block.querySelector(".thread-foot");
-      const mode = editing ? (this.drafts.get(t.key).sending ? "sending" : "edit") : this.finished ? "finished" : "read";
+      let mode = this.finished ? "finished" : "read";
+      if (editing) mode = draft.sending ? "sending" : draft.extending ? "range" : "edit";
       if (foot.dataset.mode !== mode) {
         foot.dataset.mode = mode;
         foot.replaceChildren();
@@ -374,8 +378,9 @@ class LineNotes {
     kind.add(new Option("Вопрос", "question")); kind.add(new Option("Правка", "change"));
     kind.value = d.kind;
     const rangePrompt = "Нажми последнюю строку";
-    const extend = button(this.active.get(root.id)?.extending ? rangePrompt : "Диапазон", () => {
-      this.active.get(root.id).extending = true;
+    const extend = button(d.extending ? rangePrompt : "Диапазон", () => {
+      d.extending = true;
+      foot.dataset.mode = "range";
       extend.textContent = rangePrompt;
     }, "quiet");
     const discard = button("Отменить", () => {
@@ -429,7 +434,7 @@ class LineNotes {
     }
     d.attempt = {text, kind: d.kind};
     d.sending = true;
-    for (const selection of this.active.values()) if (selection.key === d.key) selection.extending = false;
+    d.extending = false;
     this.refresh();
     try {
       const data = await request("messages", {

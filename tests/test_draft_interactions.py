@@ -35,7 +35,10 @@ def test_opening_a_thread_does_not_extend_a_draft(live_review, browser_page):
     assert sent["anchor"]["start_line"] == sent["anchor"]["end_line"] == 2
 
 
-def test_bulk_send_locks_editor_and_restores_draft_on_failure(live_review, browser_page):
+@pytest.mark.parametrize("leave_point", [False, True])
+def test_bulk_send_locks_editor_and_restores_draft_on_failure(
+    live_review, browser_page, leave_point
+):
     expect = pytest.importorskip("playwright.sync_api").expect
     review, url = live_review
     page = browser_page
@@ -45,13 +48,19 @@ def test_bulk_send_locks_editor_and_restores_draft_on_failure(live_review, brows
     editor = code.get_by_role("textbox")
     editor.fill("Проверить условие")
     code.get_by_role("button", name="Диапазон").click()
+    if leave_point:
+        page.get_by_role("button", name="Откуда приходит статус", exact=False).click()
     held = []
     page.route("**/api/messages", lambda route: held.append(route))
     bulk = page.get_by_role("button", name="Отправить черновики")
     with page.expect_request("**/api/messages"):
         bulk.click()
-    expect(editor).to_be_disabled()
+    if not leave_point:
+        expect(editor).to_be_disabled()
     held.pop().fulfill(status=503, json={"error": "Попробуйте ещё раз"})
+    expect(page.locator("#notice")).to_contain_text("Попробуйте ещё раз")
+    if leave_point:
+        page.go_back()
     expect(editor).to_be_enabled()
     expect(editor).to_have_value("Проверить условие")
     expect(code.get_by_role("alert")).to_have_text("Попробуйте ещё раз")
@@ -96,8 +105,9 @@ def test_batch_preserves_edits_and_skips_discarded_drafts(live_review, browser_p
     expect(editor).to_have_value("Ещё не готово")
 
 
-def test_late_acknowledgement_preserves_edits_and_the_retry_uses_a_new_id(
-    live_review, browser_page
+@pytest.mark.parametrize("retry_text", ["Первая версия", "Дополненная версия"])
+def test_late_receipt_only_acknowledges_the_version_being_sent(
+    live_review, browser_page, retry_text
 ):
     expect = pytest.importorskip("playwright.sync_api").expect
     review, url = live_review
@@ -122,9 +132,10 @@ def test_late_acknowledgement_preserves_edits_and_the_retry_uses_a_new_id(
     updates.pop().fulfill(json=review.discussion.read())
     expect(source.locator(".message.user")).to_contain_text("Первая версия")
     expect(editor).to_have_value("Дополненная версия")
+    editor.fill(retry_text)
     editor.press("Enter")
     expect(editor).to_have_count(0)
-    assert [m["text"] for m in review.discussion.read()["messages"]] == [
-        "Первая версия",
-        "Дополненная версия",
-    ]
+    expected = ["Первая версия"]
+    if retry_text != expected[0]:
+        expected.append(retry_text)
+    assert [m["text"] for m in review.discussion.read()["messages"]] == expected
