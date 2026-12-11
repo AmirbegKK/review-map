@@ -35,6 +35,29 @@ def test_opening_a_thread_does_not_extend_a_draft(live_review, browser_page):
     assert sent["anchor"]["start_line"] == sent["anchor"]["end_line"] == 2
 
 
+def test_reopening_a_collapsed_draft_does_not_resume_a_range(live_review, browser_page):
+    expect = pytest.importorskip("playwright.sync_api").expect
+    _, url = live_review
+    page = browser_page
+    page.goto(url)
+    source = page.locator("#source")
+    first = source.get_by_role("button", name="Обсудить строку 2, Стало")
+    editor = source.get_by_role("textbox")
+    first.click()
+    editor.fill("Только строка 2")
+    source.get_by_role("button", name="Диапазон", exact=True).click()
+    source.get_by_role("button", name="Свернуть", exact=True).click()
+    first.click()
+    expect(source.get_by_role("button", name="Диапазон", exact=True)).to_have_attribute(
+        "aria-pressed", "false"
+    )
+    source.get_by_role("button", name="Обсудить строку 3, Стало").click()
+    expect(editor).to_have_accessible_name("Комментарий: Стало · стр. 3")
+    expect(editor).to_have_value("")
+    first.click()
+    expect(editor).to_have_value("Только строка 2")
+
+
 @pytest.mark.parametrize("leave_point", [False, True])
 def test_bulk_send_locks_editor_and_restores_draft_on_failure(
     live_review, browser_page, leave_point

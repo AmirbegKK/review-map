@@ -1,5 +1,12 @@
 "use strict";
 
+const armedRange = ".extend-range[aria-pressed=true]";
+
+function setRangeMode(toggle, enabled) {
+  toggle.setAttribute("aria-pressed", String(enabled));
+  toggle.textContent = enabled ? "Нажми последнюю строку" : "Диапазон";
+}
+
 // The same immutable source range is one conversation, whichever view displayed it.
 class LineNotes {
   constructor(state, changed) {
@@ -158,9 +165,10 @@ class LineNotes {
         if (!this.findPin(root, side, i)) { notice("Выбери непрерывный фрагмент одной версии файла."); return; }
       }
     }
+    const toggle = root.querySelector(armedRange);
+    if (toggle) setRangeMode(toggle, false);
     const previous = this.active.get(root.id);
     const previousDraft = this.drafts.get(previous?.key);
-    if (previousDraft) previousDraft.extending = false;
     if (!this.drafts.has(key)) {
       const carry = extend && previousDraft && !previousDraft.sending;
       this.drafts.set(key, {
@@ -192,7 +200,7 @@ class LineNotes {
       this.refresh();
       return;
     }
-    const extend = (shift || this.drafts.get(a?.key)?.extending) && a?.anchor.path === root.dataset.notePath && a.anchor.side === side;
+    const extend = (shift || root.querySelector(armedRange)) && a?.anchor.path === root.dataset.notePath && a.anchor.side === side;
     if (!extend) {
       const anchored = [...this.unsent, ...this.messages.values()].filter(({anchor}) =>
         anchor.path === root.dataset.notePath && anchor.side === side && anchor.end_line === n);
@@ -335,7 +343,7 @@ class LineNotes {
       }
       const foot = block.querySelector(".thread-foot");
       let mode = this.finished ? "finished" : "read";
-      if (editing) mode = draft.sending ? "sending" : draft.extending ? "range" : "edit";
+      if (editing) mode = draft.sending ? "sending" : "edit";
       if (foot.dataset.mode !== mode) {
         foot.dataset.mode = mode;
         foot.replaceChildren();
@@ -377,12 +385,9 @@ class LineNotes {
     kind.setAttribute("aria-label", "Тип комментария");
     kind.add(new Option("Вопрос", "question")); kind.add(new Option("Правка", "change"));
     kind.value = d.kind;
-    const rangePrompt = "Нажми последнюю строку";
-    const extend = button(d.extending ? rangePrompt : "Диапазон", () => {
-      d.extending = true;
-      foot.dataset.mode = "range";
-      extend.textContent = rangePrompt;
-    }, "quiet");
+    // Choosing an end line is a gesture in this editor, not part of a saved draft.
+    const extend = button("", () => setRangeMode(extend, true), "quiet extend-range");
+    setRangeMode(extend, false);
     const discard = button("Отменить", () => {
       this.drafts.delete(thread.key); this.active.delete(root.id); this.refresh();
     }, "quiet");
@@ -434,7 +439,6 @@ class LineNotes {
     }
     d.attempt = {text, kind: d.kind};
     d.sending = true;
-    d.extending = false;
     this.refresh();
     try {
       const data = await request("messages", {
