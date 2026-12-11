@@ -58,7 +58,7 @@ class LineNotes {
     root.querySelector(`.side-picker button[data-side="${a.side}"]`)?.click();
     this.collapsed.delete(item.key);
     const draft = this.drafts.get(item.key);
-    if (draft && !this.finished) this.select(root, a.side, a.start_line, a.end_line, a.columns, draft.quote);
+    if (draft && !this.finished) this.select(root, a.side, a.start_line, a.end_line, {columns: a.columns, quote: draft.quote});
     else this.paint(root);
     const block = [...root.querySelectorAll(".thread")].find((el) => el.dataset.key === item.key);
     if (!block) return false;
@@ -146,7 +146,7 @@ class LineNotes {
     }
   }
 
-  select(root, side, first, last, columns, quote) {
+  select(root, side, first, last, {columns, quote, extend = false} = {}) {
     const lo = Math.min(first, last), hi = Math.max(first, last);
     if (hi - lo >= 50) { notice("Для одного комментария выбери до 50 строк."); return; }
     const anchor = {path: root.dataset.notePath, side, start_line: lo, end_line: hi};
@@ -159,8 +159,8 @@ class LineNotes {
     }
     const previous = this.active.get(root.id);
     if (!this.drafts.has(key)) {
-      const draft = first !== last && previous?.pivot === first && this.drafts.get(previous.key);
-      const carry = draft && !draft.sending && previous.anchor.side === side && previous.anchor.path === anchor.path;
+      const draft = extend && previous && this.drafts.get(previous.key);
+      const carry = draft && !draft.sending;
       this.drafts.set(key, {
         anchor, key, quote, id: crypto.randomUUID().replaceAll("-", ""), point_id: root.dataset.point || null,
         text: carry ? draft.text : "", kind: carry ? draft.kind : "question",
@@ -197,11 +197,11 @@ class LineNotes {
       for (const item of anchored) this.collapsed.delete(this.key(item.anchor));
       if (anchored.length) {
         const first = anchored[0];
-        this.select(root, side, first.anchor.start_line, n, first.anchor.columns, first.selection || first.quote);
+        this.select(root, side, first.anchor.start_line, n, {columns: first.anchor.columns, quote: first.selection || first.quote});
         return;
       }
     }
-    this.select(root, side, extend ? a.pivot : n, n);
+    this.select(root, side, extend ? a.pivot : n, n, {extend});
   }
 
   offerSelection() {
@@ -254,7 +254,7 @@ class LineNotes {
     const action = button(`Обсудить ${offer.lo === offer.hi ? `строку ${offer.lo}` : `строки ${offer.lo}–${offer.hi}`}`, () => {
       window.getSelection().removeAllRanges();
       action.remove();
-      this.select(offer.root, offer.side, offer.lo, offer.hi, offer.columns, offer.quote);
+      this.select(offer.root, offer.side, offer.lo, offer.hi, offer);
     }, "selection-action");
     action._line = offer.line; action._lo = offer.lo; action._side = offer.side; action._cols = String(offer.columns);
     action.addEventListener("mousedown", (e) => e.preventDefault());
@@ -331,7 +331,7 @@ class LineNotes {
         }));
       }
       const foot = block.querySelector(".thread-foot");
-      const mode = editing ? "edit" : this.finished ? "finished" : "read";
+      const mode = editing ? (this.drafts.get(t.key).sending ? "sending" : "edit") : this.finished ? "finished" : "read";
       if (foot.dataset.mode !== mode) {
         foot.dataset.mode = mode;
         foot.replaceChildren();
@@ -339,7 +339,7 @@ class LineNotes {
         if (mode === "read") {
           const status = element("span", "", "thread-status");
           foot.append(status, button(this.drafts.get(t.key)?.text ? "Продолжить черновик" : "Уточнить", () => {
-            this.select(root, a.side, a.start_line, a.end_line, a.columns, t.messages[0]?.selection);
+            this.select(root, a.side, a.start_line, a.end_line, {columns: a.columns, quote: t.messages[0]?.selection});
           }, "quiet"));
         }
       }
@@ -401,13 +401,9 @@ class LineNotes {
       ev.preventDefault();
       if (!ev.repeat && !send.disabled) form.requestSubmit(send);
     };
-    form.onsubmit = async (ev) => {
+    form.onsubmit = (ev) => {
       ev.preventDefault();
-      const promise = this.send(d);
-      state();
-      await promise;
-      error.textContent = d.error || "";
-      state();
+      this.send(d);
     };
     state();
     controls.append(kind, explain, extend, discard, send);
@@ -416,7 +412,8 @@ class LineNotes {
 
   async send(d) {
     if (d.sending || !d.text.trim() || this.finished) return false;
-    d.sending = true; this.changed();
+    d.sending = true;
+    this.refresh();
     try {
       const data = await request("messages", {
         method: "POST", headers: {"Content-Type": "application/json"},
