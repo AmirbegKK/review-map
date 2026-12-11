@@ -44,6 +44,7 @@ def test_bulk_send_locks_editor_and_restores_draft_on_failure(live_review, brows
     code.get_by_role("button", name="Обсудить строку 2, Стало").click()
     editor = code.get_by_role("textbox")
     editor.fill("Проверить условие")
+    code.get_by_role("button", name="Диапазон").click()
     held = []
     page.route("**/api/messages", lambda route: held.append(route))
     bulk = page.get_by_role("button", name="Отправить черновики")
@@ -54,6 +55,10 @@ def test_bulk_send_locks_editor_and_restores_draft_on_failure(live_review, brows
     expect(editor).to_be_enabled()
     expect(editor).to_have_value("Проверить условие")
     expect(code.get_by_role("alert")).to_have_text("Попробуйте ещё раз")
+    code.get_by_role("button", name="Обсудить строку 3, Стало").click()
+    expect(editor).to_have_accessible_name("Комментарий: Стало · стр. 3")
+    expect(editor).to_have_value("")
+    code.get_by_role("button", name="Обсудить строку 2, Стало").click()
     editor.fill("Уточнённая версия")
     with page.expect_request("**/api/messages"):
         bulk.click()
@@ -61,3 +66,65 @@ def test_bulk_send_locks_editor_and_restores_draft_on_failure(live_review, brows
     held.pop().continue_()
     expect(editor).to_have_count(0)
     assert [m["text"] for m in review.discussion.read()["messages"]] == ["Уточнённая версия"]
+
+
+def test_batch_preserves_edits_and_skips_discarded_drafts(live_review, browser_page):
+    expect = pytest.importorskip("playwright.sync_api").expect
+    review, url = live_review
+    page = browser_page
+    page.goto(url)
+    page.get_by_role("button", name="Метод", exact=True).click()
+    source = page.locator("#source")
+    editor = source.get_by_role("textbox")
+    for n, text in enumerate(["Первый вопрос", "Хочу удалить", "Хочу уточнить"], start=1):
+        source.get_by_role("button", name=f"Обсудить строку {n}, Стало", exact=True).click()
+        editor.fill(text)
+    held = []
+    path = "**/api/messages"
+    page.route(path, lambda route: held.append(route), times=1)
+    bulk = page.get_by_role("button", name="Отправить черновики")
+    with page.expect_request(path):
+        bulk.click()
+    editor.fill("Ещё не готово")
+    source.get_by_role("button", name="Обсудить строку 2, Стало", exact=True).click()
+    source.get_by_role("button", name="Отменить", exact=True).click()
+    held.pop().continue_()
+    expect(page.locator("#notice")).to_contain_text("Ревью остаётся открытым")
+    assert [m["text"] for m in review.discussion.read()["messages"]] == ["Первый вопрос"]
+    expect(bulk).to_be_enabled()
+    source.get_by_role("button", name="Обсудить строку 3, Стало", exact=True).click()
+    expect(editor).to_have_value("Ещё не готово")
+
+
+def test_late_acknowledgement_preserves_edits_and_the_retry_uses_a_new_id(
+    live_review, browser_page
+):
+    expect = pytest.importorskip("playwright.sync_api").expect
+    review, url = live_review
+    page = browser_page
+    updates = []
+    page.route("**/api/discussion?*", lambda route: updates.append(route))
+    with page.expect_request("**/api/discussion?*"):
+        page.goto(url)
+    source = page.locator("#source")
+    source.get_by_role("button", name="Обсудить строку 2, Стало").click()
+    editor = source.get_by_role("textbox")
+    editor.fill("Первая версия")
+
+    def lose_response(route):
+        review.post_message(LineMessage.model_validate(route.request.post_data_json))
+        route.fulfill(status=503, json={"error": "Ответ не доставлен"})
+
+    page.route("**/api/messages", lose_response, times=1)
+    editor.press("Enter")
+    expect(source.get_by_role("alert")).not_to_be_empty()
+    editor.fill("Дополненная версия")
+    updates.pop().fulfill(json=review.discussion.read())
+    expect(source.locator(".message.user")).to_contain_text("Первая версия")
+    expect(editor).to_have_value("Дополненная версия")
+    editor.press("Enter")
+    expect(editor).to_have_count(0)
+    assert [m["text"] for m in review.discussion.read()["messages"]] == [
+        "Первая версия",
+        "Дополненная версия",
+    ]

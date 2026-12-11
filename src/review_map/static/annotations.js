@@ -75,7 +75,7 @@ class LineNotes {
       const k = this.key(message.anchor);
       if (message.role === "agent") this.collapsed.delete(k);
       const draft = this.drafts.get(k);
-      if (draft?.id === message.id) {
+      if (draft?.id === message.id && draft.text.trim() === message.text && draft.kind === message.kind) {
         this.drafts.delete(k);
         for (const [scope, a] of this.active) if (a.key === k) this.active.delete(scope);
       }
@@ -373,9 +373,10 @@ class LineNotes {
     kind.setAttribute("aria-label", "Тип комментария");
     kind.add(new Option("Вопрос", "question")); kind.add(new Option("Правка", "change"));
     kind.value = d.kind;
-    const extend = button("Диапазон", () => {
+    const rangePrompt = "Нажми последнюю строку";
+    const extend = button(this.active.get(root.id)?.extending ? rangePrompt : "Диапазон", () => {
       this.active.get(root.id).extending = true;
-      extend.textContent = "Нажми последнюю строку";
+      extend.textContent = rangePrompt;
     }, "quiet");
     const discard = button("Отменить", () => {
       this.drafts.delete(thread.key); this.active.delete(root.id); this.refresh();
@@ -410,14 +411,30 @@ class LineNotes {
     form.append(input, controls, hint, error); foot.append(form);
   }
 
+  async sendBatch() {
+    // Keep an edit made while an earlier request is in flight for the next submission.
+    const queue = this.unsent.map((draft) => ({draft, text: draft.text, kind: draft.kind}));
+    for (const {draft, text, kind} of queue) {
+      if (this.drafts.get(draft.key) !== draft || draft.text !== text || draft.kind !== kind || draft.sending) continue;
+      if (!await this.send(draft)) throw new Error(draft.error || "Черновик не отправлен.");
+    }
+  }
+
   async send(d) {
     if (d.sending || !d.text.trim() || this.finished) return false;
+    const text = d.text.trim();
+    // A missing receipt is not proof of failure. Only an identical retry may reuse its ID.
+    if (d.attempt && (d.attempt.text !== text || d.attempt.kind !== d.kind)) {
+      d.id = crypto.randomUUID().replaceAll("-", "");
+    }
+    d.attempt = {text, kind: d.kind};
     d.sending = true;
+    for (const selection of this.active.values()) if (selection.key === d.key) selection.extending = false;
     this.refresh();
     try {
       const data = await request("messages", {
         method: "POST", headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({id: d.id, point_id: d.point_id, kind: d.kind, anchor: d.anchor, text: d.text.trim()}),
+        body: JSON.stringify({id: d.id, point_id: d.point_id, anchor: d.anchor, ...d.attempt}),
       });
       this.ingest([data.message]);
       this.collapsed.delete(d.key);
