@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from hmac import compare_digest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from threading import Thread
@@ -10,6 +11,8 @@ from urllib.parse import parse_qs, urlsplit
 
 from pydantic import ValidationError
 
+from .anchors import Anchor
+from .checks import CheckReport, excerpt
 from .review import LineMessage, Store, Submission
 from .snapshot import ReviewError
 
@@ -17,6 +20,7 @@ ASSETS = {
     "": ("index.html", "text/html"),
     "app.js": ("app.js", "text/javascript"),
     "annotations.js": ("annotations.js", "text/javascript"),
+    "checks.js": ("checks.js", "text/javascript"),
     "style.css": ("style.css", "text/css"),
 }
 
@@ -81,9 +85,6 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("Host") != self.server.host:
             self.json(403, {"error": "Invalid host."})
             return
-        if self.command == "POST" and self.headers.get("Origin") != self.server.origin:
-            self.json(403, {"error": "Invalid origin."})
-            return
         try:
             url = urlsplit(self.path)
             prefix, namespace, rid, endpoint = url.path.split("/", 3)
@@ -93,6 +94,18 @@ class Handler(BaseHTTPRequestHandler):
         review = self.server.store.find(rid) if prefix == "" and namespace == "r" else None
         if review is None:
             self.json(404, {"error": "Review not found; open it again from OpenCode."})
+            return
+        worker_request = (self.command, endpoint) in {("GET", "api/source"), ("POST", "api/check")}
+        origin = self.headers.get("Origin")
+        if worker_request:
+            key = self.headers.get("X-Review-Key", "").encode()
+            if origin not in {None, self.server.origin} or not compare_digest(
+                key, review.check.worker_key.encode()
+            ):
+                self.json(403, {"error": "Independent reviewer access required."})
+                return
+        elif self.command == "POST" and origin != self.server.origin:
+            self.json(403, {"error": "Invalid origin."})
             return
         try:
             query = parse_qs(url.query, max_num_fields=8)
@@ -104,6 +117,14 @@ class Handler(BaseHTTPRequestHandler):
                     )
                 elif endpoint == "api/map":
                     self.json(200, review.as_dict())
+                elif endpoint == "api/check-input":
+                    self.json(200, review.reading_material())
+                elif endpoint == "api/source":
+                    anchor = Anchor.model_validate({k: v[0] for k, v in query.items()})
+                    lines = excerpt(review.snapshot, anchor, limit=200)
+                    self.json(200, {"start": anchor.start_line, "lines": lines})
+                elif endpoint == "api/check":
+                    self.json(200, review.check.read())
                 elif endpoint == "api/detail":
                     self.json(200, review.detail(query["point"][0], query["view"][0]))
                 elif endpoint == "api/diff":
@@ -117,7 +138,7 @@ class Handler(BaseHTTPRequestHandler):
                     )
                 else:
                     self.json(404, {"error": "Unknown endpoint."})
-            elif endpoint in {"api/submit", "api/messages"}:
+            elif endpoint in {"api/submit", "api/messages", "api/check"}:
                 if self.headers.get_content_type() != "application/json":
                     self.json(415, {"error": "Expected JSON."})
                     return
@@ -126,7 +147,10 @@ class Handler(BaseHTTPRequestHandler):
                     self.json(413, {"error": "Invalid submission size."})
                     return
                 body = self.rfile.read(length)
-                if endpoint == "api/messages":
+                if endpoint == "api/check":
+                    report = CheckReport.model_validate_json(body)
+                    self.json(200, review.check.publish(report, review.snapshot, review.points))
+                elif endpoint == "api/messages":
                     self.json(
                         200, {"message": review.post_message(LineMessage.model_validate_json(body))}
                     )

@@ -107,6 +107,9 @@ h1 { margin-top: 6px; font: 500 23px/1.12 var(--display); letter-spacing: -.025e
 .margin-text { text-overflow: ellipsis; white-space: nowrap; overflow: hidden; font-size: 14px; }
 .inventory { color: var(--muted); }
 .inventory p { margin-top: 8px; font-size: 12px; }
+#check-body h3 { margin: 12px 0 0; font-size: 14px; }
+.check-evidence { margin-top: 4px; font-size: 12px; overflow-wrap: anywhere; }
+.check-evidence pre { overflow-x: auto; margin: 6px 0; color: var(--ink); }
 #snapshot-caption { font: 11px/1.5 var(--mono); }
 #files { margin-top: 9px; padding: 2px; overflow-x: auto; font: 12px/1.4 var(--mono); }
 .file-folder > summary, .tree-file { display: grid; grid-template-columns: 8px minmax(0, 1fr) auto; align-items: center; gap: 6px; width: 100%; min-height: 29px; padding: 4px 5px; border: 0; border-radius: 5px; background: transparent; color: var(--ink); text-align: left; font: inherit; overflow-wrap: anywhere; }

@@ -1,5 +1,12 @@
 "use strict";
 
+const armedRange = ".extend-range[aria-pressed=true]";
+
+function setRangeMode(toggle, enabled) {
+  toggle.setAttribute("aria-pressed", String(enabled));
+  toggle.textContent = enabled ? "Нажми последнюю строку" : "Диапазон";
+}
+
 // The same immutable source range is one conversation, whichever view displayed it.
 class LineNotes {
   constructor(state, changed) {
@@ -58,7 +65,7 @@ class LineNotes {
     root.querySelector(`.side-picker button[data-side="${a.side}"]`)?.click();
     this.collapsed.delete(item.key);
     const draft = this.drafts.get(item.key);
-    if (draft && !this.finished) this.select(root, a.side, a.start_line, a.end_line, a.columns, draft.quote);
+    if (draft && !this.finished) this.select(root, a.side, a.start_line, a.end_line, {columns: a.columns, quote: draft.quote});
     else this.paint(root);
     const block = [...root.querySelectorAll(".thread")].find((el) => el.dataset.key === item.key);
     if (!block) return false;
@@ -68,20 +75,21 @@ class LineNotes {
   }
 
   ingest(messages) {
-    let added = false;
+    let changed = false;
     for (const message of messages) {
-      if (this.messages.has(message.id)) continue;
-      this.messages.set(message.id, message);
       const k = this.key(message.anchor);
-      if (message.role === "agent") this.collapsed.delete(k);
       const draft = this.drafts.get(k);
-      if (draft?.id === message.id) {
+      if (draft?.id === message.id && draft.text.trim() === message.text && draft.kind === message.kind) {
         this.drafts.delete(k);
         for (const [scope, a] of this.active) if (a.key === k) this.active.delete(scope);
+        changed = true;
       }
-      added = true;
+      if (this.messages.has(message.id)) continue;
+      this.messages.set(message.id, message);
+      if (message.role === "agent") this.collapsed.delete(k);
+      changed = true;
     }
-    return added;
+    return changed;
   }
 
   async watch() {
@@ -146,7 +154,7 @@ class LineNotes {
     }
   }
 
-  select(root, side, first, last, columns, quote) {
+  select(root, side, first, last, {columns, quote, extend = false} = {}) {
     const lo = Math.min(first, last), hi = Math.max(first, last);
     if (hi - lo >= 50) { notice("Для одного комментария выбери до 50 строк."); return; }
     const anchor = {path: root.dataset.notePath, side, start_line: lo, end_line: hi};
@@ -157,13 +165,15 @@ class LineNotes {
         if (!this.findPin(root, side, i)) { notice("Выбери непрерывный фрагмент одной версии файла."); return; }
       }
     }
+    const toggle = root.querySelector(armedRange);
+    if (toggle) setRangeMode(toggle, false);
     const previous = this.active.get(root.id);
+    const previousDraft = this.drafts.get(previous?.key);
     if (!this.drafts.has(key)) {
-      const draft = first !== last && previous?.pivot === first && this.drafts.get(previous.key);
-      const carry = draft && !draft.sending && previous.anchor.side === side && previous.anchor.path === anchor.path;
+      const carry = extend && previousDraft && !previousDraft.sending;
       this.drafts.set(key, {
         anchor, key, quote, id: crypto.randomUUID().replaceAll("-", ""), point_id: root.dataset.point || null,
-        text: carry ? draft.text : "", kind: carry ? draft.kind : "question",
+        text: carry ? previousDraft.text : "", kind: carry ? previousDraft.kind : "question",
       });
       if (carry) this.drafts.delete(previous.key);
     }
@@ -190,18 +200,18 @@ class LineNotes {
       this.refresh();
       return;
     }
-    const extend = (shift || a?.extending) && a?.anchor.path === root.dataset.notePath && a.anchor.side === side;
+    const extend = (shift || root.querySelector(armedRange)) && a?.anchor.path === root.dataset.notePath && a.anchor.side === side;
     if (!extend) {
       const anchored = [...this.unsent, ...this.messages.values()].filter(({anchor}) =>
         anchor.path === root.dataset.notePath && anchor.side === side && anchor.end_line === n);
       for (const item of anchored) this.collapsed.delete(this.key(item.anchor));
       if (anchored.length) {
         const first = anchored[0];
-        this.select(root, side, first.anchor.start_line, n, first.anchor.columns, first.selection || first.quote);
+        this.select(root, side, first.anchor.start_line, n, {columns: first.anchor.columns, quote: first.selection || first.quote});
         return;
       }
     }
-    this.select(root, side, extend ? a.pivot : n, n);
+    this.select(root, side, extend ? a.pivot : n, n, {extend});
   }
 
   offerSelection() {
@@ -254,7 +264,7 @@ class LineNotes {
     const action = button(`Обсудить ${offer.lo === offer.hi ? `строку ${offer.lo}` : `строки ${offer.lo}–${offer.hi}`}`, () => {
       window.getSelection().removeAllRanges();
       action.remove();
-      this.select(offer.root, offer.side, offer.lo, offer.hi, offer.columns, offer.quote);
+      this.select(offer.root, offer.side, offer.lo, offer.hi, offer);
     }, "selection-action");
     action._line = offer.line; action._lo = offer.lo; action._side = offer.side; action._cols = String(offer.columns);
     action.addEventListener("mousedown", (e) => e.preventDefault());
@@ -287,8 +297,9 @@ class LineNotes {
     for (const t of entries.values()) {
       const a = t.anchor, pin = this.findPin(root, a.side, a.end_line);
       if (!pin) continue;
-      if (t.messages.length || this.drafts.get(t.key)?.text) pin.classList.add("has-note");
-      const editing = active?.key === t.key && this.drafts.has(t.key) && !this.finished;
+      const draft = this.drafts.get(t.key);
+      if (t.messages.length || draft?.text) pin.classList.add("has-note");
+      const editing = active?.key === t.key && draft && !this.finished;
       if (editing) {
         pin.classList.add("selected-pin");
         for (let i = a.start_line; i <= a.end_line; i++) {
@@ -331,7 +342,8 @@ class LineNotes {
         }));
       }
       const foot = block.querySelector(".thread-foot");
-      const mode = editing ? "edit" : this.finished ? "finished" : "read";
+      let mode = this.finished ? "finished" : "read";
+      if (editing) mode = draft.sending ? "sending" : "edit";
       if (foot.dataset.mode !== mode) {
         foot.dataset.mode = mode;
         foot.replaceChildren();
@@ -339,7 +351,7 @@ class LineNotes {
         if (mode === "read") {
           const status = element("span", "", "thread-status");
           foot.append(status, button(this.drafts.get(t.key)?.text ? "Продолжить черновик" : "Уточнить", () => {
-            this.select(root, a.side, a.start_line, a.end_line, a.columns, t.messages[0]?.selection);
+            this.select(root, a.side, a.start_line, a.end_line, {columns: a.columns, quote: t.messages[0]?.selection});
           }, "quiet"));
         }
       }
@@ -373,10 +385,9 @@ class LineNotes {
     kind.setAttribute("aria-label", "Тип комментария");
     kind.add(new Option("Вопрос", "question")); kind.add(new Option("Правка", "change"));
     kind.value = d.kind;
-    const extend = button("Диапазон", () => {
-      this.active.get(root.id).extending = true;
-      extend.textContent = "Нажми последнюю строку";
-    }, "quiet");
+    // Choosing an end line is a gesture in this editor, not part of a saved draft.
+    const extend = button("", () => setRangeMode(extend, true), "quiet extend-range");
+    setRangeMode(extend, false);
     const discard = button("Отменить", () => {
       this.drafts.delete(thread.key); this.active.delete(root.id); this.refresh();
     }, "quiet");
@@ -401,26 +412,38 @@ class LineNotes {
       ev.preventDefault();
       if (!ev.repeat && !send.disabled) form.requestSubmit(send);
     };
-    form.onsubmit = async (ev) => {
+    form.onsubmit = (ev) => {
       ev.preventDefault();
-      const promise = this.send(d);
-      state();
-      await promise;
-      error.textContent = d.error || "";
-      state();
+      this.send(d);
     };
     state();
     controls.append(kind, explain, extend, discard, send);
     form.append(input, controls, hint, error); foot.append(form);
   }
 
+  async sendBatch() {
+    // Keep an edit made while an earlier request is in flight for the next submission.
+    const queue = this.unsent.map((draft) => ({draft, text: draft.text, kind: draft.kind}));
+    for (const {draft, text, kind} of queue) {
+      if (this.drafts.get(draft.key) !== draft || draft.text !== text || draft.kind !== kind || draft.sending) continue;
+      if (!await this.send(draft)) throw new Error(draft.error || "Черновик не отправлен.");
+    }
+  }
+
   async send(d) {
     if (d.sending || !d.text.trim() || this.finished) return false;
-    d.sending = true; this.changed();
+    const text = d.text.trim();
+    // A missing receipt is not proof of failure. Only an identical retry may reuse its ID.
+    if (d.attempt && (d.attempt.text !== text || d.attempt.kind !== d.kind)) {
+      d.id = crypto.randomUUID().replaceAll("-", "");
+    }
+    d.attempt = {text, kind: d.kind};
+    d.sending = true;
+    this.refresh();
     try {
       const data = await request("messages", {
         method: "POST", headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({id: d.id, point_id: d.point_id, kind: d.kind, anchor: d.anchor, text: d.text.trim()}),
+        body: JSON.stringify({id: d.id, point_id: d.point_id, anchor: d.anchor, ...d.attempt}),
       });
       this.ingest([data.message]);
       this.collapsed.delete(d.key);
