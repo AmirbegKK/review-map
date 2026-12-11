@@ -13,6 +13,7 @@ from typing import Annotated, Any
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field
 
+from .checks import REVIEW_TASK
 from .review import AuthoredMap, MapSpec, SnapshotID, Store
 from .snapshot import Git, ReviewError, Snapshot
 from .web import LocalWeb
@@ -29,7 +30,12 @@ def make_mcp(git: Git, store: Store, web: LocalWeb, browser: bool) -> FastMCP:
             "lookup tables that determine behavior, with declarations from the snapshot. "
             "Link supporting functions and tests by exact ranges; keep them out of the main route. "
             "Say why you chose a behavior, not just what the code does; leave unknown intent unset. "
-            "Present the URL. Wait for inline messages using wait_review_feedback(after=0). "
+            "Present the URL immediately. On open_review_map, delegate the returned "
+            "independent_review job to a separate read-only background agent using the host's "
+            "native subagent facility. Pass it the whole job privately. Do not review your own "
+            "map in its place or wait for the audit before presenting the map. If background "
+            "delegation is unavailable, say so and leave the check unstarted. "
+            "Wait for inline messages using wait_review_feedback(after=0). "
             "Answer each message with reply_to_comment in the SAME browser thread, and wait again "
             "with the returned cursor until the reviewer finishes. A pending wait is not completion."
         ),
@@ -74,7 +80,20 @@ def make_mcp(git: Git, store: Store, web: LocalWeb, browser: bool) -> FastMCP:
         url = web.url(review.id)
         if browser:
             await asyncio.to_thread(launch_browser, url)
-        return {"review_id": review.id, "url": url, "snapshot_id": snapshot_id}
+        return {
+            "review_id": review.id,
+            "url": url,
+            "snapshot_id": snapshot_id,
+            "independent_review": {
+                "dispatch": "Start a separate background reviewer now; give it this job.",
+                "task": REVIEW_TASK,
+                "map_url": url + "api/check-input",
+                "diff_url": url + "api/diff",
+                "source_url": url + "api/source",
+                "report_url": url + "api/check",
+                "worker_key": review.check.worker_key,
+            },
+        }
 
     @mcp.tool()
     async def wait_review_feedback(

@@ -885,6 +885,7 @@ async function init() {
     $("atlas-toggle").hidden = false;
     history.scrollRestoration = "manual";
     followFragment(true);
+    watchReviewCheck(map.check, map.discussion?.live);
     if (notes) notes.watch();
     else notice("Карта открыта старым сервером. Открой новое ревью, чтобы комментировать строки.");
   } catch (error) {

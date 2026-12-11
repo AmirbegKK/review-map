@@ -49,7 +49,7 @@ async def run_review(repo, spec, interactions, author=None):
                 },
             )
         )
-        tasks = [waiting, asyncio.create_task(asyncio.to_thread(interactions, opened["url"]))]
+        tasks = [waiting, asyncio.create_task(asyncio.to_thread(interactions, opened))]
         if author:
             tasks.append(asyncio.create_task(author(session, opened["review_id"])))
         try:
@@ -64,7 +64,8 @@ async def run_review(repo, spec, interactions, author=None):
 
 
 def test_stdio_http_loop_and_origin_check(repo, spec):
-    def interact(url):
+    def interact(opened):
+        url = opened["url"]
         view = open_http(url + "api/map")
         assert view["points"]["test"]["status"] == "added"
         data = json.dumps(
@@ -146,7 +147,8 @@ def test_browser_focus_navigation_and_back(repo, spec):
             )
             cursor = update["cursor"]
 
-    def interact(url):
+    def interact(opened):
+        url = opened["url"]
         with playwright.sync_playwright() as engine:
             browser = engine.chromium.launch(executable_path=os.environ.get("REVIEW_MAP_CHROMIUM"))
             page = browser.new_page()

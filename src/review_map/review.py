@@ -9,8 +9,10 @@ from threading import Lock
 from typing import Annotated, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import Field, StringConstraints
 
+from .anchors import Anchor, Input
+from .checks import ReviewCheck
 from .discussion import Discussion
 from .snapshot import ReviewError, Snapshot
 
@@ -19,17 +21,6 @@ Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, ma
 Note = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
 BriefText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=320)]
 SnapshotID = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{32}$")]
-
-
-class Input(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-
-class Anchor(Input):
-    path: str = Field(min_length=1, max_length=1024)
-    side: Literal["new", "old"] = "new"
-    start_line: int = Field(ge=1)
-    end_line: int = Field(ge=1)
 
 
 class Link(Input):
@@ -127,6 +118,7 @@ class Review:
     points: dict[str, ResolvedPoint] = field(init=False)
     live: bool = field(default=False, kw_only=True)
     discussion: Discussion = field(default_factory=Discussion, init=False)
+    check: ReviewCheck = field(default_factory=ReviewCheck, init=False)
 
     @property
     def result(self) -> Future:
@@ -205,7 +197,7 @@ class Review:
                 point, lines, change.status if change else "unchanged", comparison, symbol_notes
             )
 
-    def as_dict(self) -> dict:
+    def reading_material(self) -> dict:
         # For changed files with some mapped lines we don't claim that the entire file was reviewed.
         anchored = {point.point.focus.path for point in self.points.values()}
         return {
@@ -214,7 +206,6 @@ class Review:
             "summary": self.spec.summary.model_dump() if self.spec.summary else None,
             "route": self.spec.route,
             "points": {pid: point.as_dict() for pid, point in self.points.items()},
-            "discussion": {**self.discussion.read(), "live": self.live},
             "snapshot": {
                 **self.snapshot.summary(),
                 "changes": [
@@ -222,6 +213,13 @@ class Review:
                     for path, change in self.snapshot.changes.items()
                 ],
             },
+        }
+
+    def as_dict(self) -> dict:
+        return {
+            **self.reading_material(),
+            "discussion": {**self.discussion.read(), "live": self.live},
+            "check": self.check.read(),
             "finished": self.result.done(),
         }
 

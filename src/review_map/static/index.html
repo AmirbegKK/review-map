@@ -6,6 +6,7 @@
   <title>Review Map</title>
   <link rel="stylesheet" href="style.css">
   <script src="annotations.js" defer></script>
+  <script src="checks.js" defer></script>
   <script src="app.js" defer></script>
 </head>
 <body>
@@ -63,6 +64,10 @@
           <p id="tree-key" class="muted" hidden>В файле есть фрагмент карты</p>
           <ul id="files" aria-label="Изменённые файлы"></ul>
           <p id="omitted-files" class="muted" hidden></p>
+        </details>
+        <details id="review-check" class="inventory" hidden>
+          <summary>Проверка карты и кода <span id="check-status" class="count" aria-live="polite"></span></summary>
+          <div id="check-body"></div>
         </details>
       </details>
     </aside>
