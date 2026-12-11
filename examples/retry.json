@@ -1,0 +1,29 @@
+{
+  "title": "Когда клиент прекращает повторять запрос",
+  "summary": {
+    "problem": "При ответе 403 клиент снова отправлял запрос, хотя права доступа не изменились.",
+    "outcome": "Ответ 403 останавливает повторы, как и ответ 400."
+  },
+  "route": ["retry"],
+  "points": [
+    {
+      "id": "retry",
+      "kind": "decision",
+      "title": "Остановиться при отказе в доступе",
+      "symbol": "should_retry",
+      "what": "Функция возвращает False для 400 и 403; остальные статусы по-прежнему дают True.",
+      "why": "Повтор того же запроса сам по себе не даёт клиенту дополнительных прав.",
+      "focus": {"path": "retry.py", "start_line": 2, "end_line": 2},
+      "context_lines": [1, 2],
+      "links": [{"target": "forbidden", "label": "Сервер ответил 403"}]
+    },
+    {
+      "id": "forbidden",
+      "kind": "test",
+      "title": "Отказ в доступе",
+      "symbol": "test_forbidden",
+      "what": "Повтор запроса при 403 не разрешён.",
+      "focus": {"path": "test_retry.py", "start_line": 4, "end_line": 5}
+    }
+  ]
+}

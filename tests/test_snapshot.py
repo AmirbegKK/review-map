@@ -1,0 +1,138 @@
+import asyncio
+
+import pytest
+from conftest import git_at
+
+from review_map.review import Anchor, Review, Submission, SymbolNote
+from review_map.snapshot import Git, ReviewError, Snapshot
+
+
+def test_worktree_and_added_files_are_frozen(repo):
+    captured = Snapshot.capture(Git(repo), "HEAD")
+    assert set(captured.changes) == {"logic.py", "test_retry.py", "obsolete.py"}
+    assert captured.changes["test_retry.py"].status == "added"
+    assert captured.changes["obsolete.py"].status == "deleted"
+    assert "400, 403" in captured.source("logic.py", "new").lines[1]
+    assert "status == 400" in captured.source("logic.py", "old").lines[1]
+    assert "+    if status in (400, 403):" in captured.changes["logic.py"].diff("logic.py")
+    (repo / "logic.py").write_text("# different after capture\n")
+    (repo / "test_retry.py").unlink()
+    assert "400, 403" in captured.source("logic.py", "new").lines[1]
+    assert "def test_permission_denied" in captured.source("test_retry.py", "new").lines[130]
+    with pytest.raises(ReviewError, match="No new source"):
+        captured.source("obsolete.py", "new")
+
+
+def test_historical_capture_and_literal_paths(repo):
+    (repo / "literal[1].py").write_text("PAYLOAD = '<script>'\n")
+    git_at(repo, "add", "-A")
+    git_at(repo, "commit", "-qm", "review target")
+    (repo / "literal[1].py").write_text("# ignored by commit comparison\n")
+    captured = Snapshot.capture(Git(repo), "HEAD^", "HEAD")
+    assert captured.source("literal[1].py", "new").lines == ["PAYLOAD = '<script>'"]
+    assert captured.source("helper.py", "new").lines[0] == "def number(response):"
+    assert "ignored.txt" not in captured.changes
+    with pytest.raises(ReviewError, match="repository-relative"):
+        captured.source("../external", "new")
+
+
+def test_nontext_and_links_are_listed_but_not_read(repo, tmp_path):
+    (tmp_path / "binary").write_bytes(b"a\0c")
+    (tmp_path / "symlink").symlink_to(tmp_path / "ignored.txt")
+    captured = Snapshot.capture(Git(repo), "HEAD")
+    assert "binary" in captured.changes["binary"].diff("binary")
+    assert "symlink" in captured.changes["symlink"].diff("symlink")
+
+
+def test_full_diff_respects_absent_sides_and_nontext_files(repo, spec):
+    (repo / "binary").write_bytes(b"no\0text")
+    (repo / "empty").touch()
+    view = Review(Snapshot.capture(Git(repo), "HEAD"), spec)
+    added = view.diff("test_retry.py", full=True)["diff"]
+    assert added.startswith("--- /dev/null\n+++ b/test_retry.py\n@@ -0,0 +1,132 @@\n")
+    deleted = view.diff("obsolete.py", full=True)["diff"]
+    assert deleted.startswith("--- a/obsolete.py\n+++ /dev/null\n")
+    assert deleted.endswith("-LEGACY = True\n")
+    assert "binary" in view.diff("binary", full=True)["diff"]
+    assert "empty file" in view.diff("empty", full=True)["diff"]
+
+
+def test_map_validates_range_and_keeps_helpers_off_route(repo, spec):
+    captured = Snapshot.capture(Git(repo), "HEAD")
+    view = Review(captured, spec)
+    payload = view.as_dict()
+    assert payload["route"] == ["retry"]
+    assert payload["points"]["test"]["excerpt"][0] == "def test_permission_denied():"
+    assert payload["points"]["helper"]["status"] == "unchanged"
+    assert view.detail("retry", "context")["start"] == 1
+    assert len(view.detail("test", "file")["lines"]) == 132
+    assert "obsolete.py" in {
+        item["path"] for item in payload["snapshot"]["changes"] if not item["has_points"]
+    }
+    spec.points[1].focus.start_line = 99
+    with pytest.raises(ReviewError, match="focus must"):
+        Review(captured, spec)
+    spec.route.append("helper")
+    with pytest.raises(ReviewError, match="every decision"):
+        Review(captured, spec)
+
+
+def test_symbol_notes_use_the_frozen_declaration_and_allow_an_external_term(repo, trial_spec):
+    snapshot = Snapshot.capture(Git(repo), "HEAD")
+    (repo / "access.py").write_text("# changed after capture\n")
+    point = trial_spec.points[0]
+    point.symbol_notes.append(
+        SymbolNote(symbol="ExternalPlan", meaning="Тип из клиентской библиотеки.")
+    )
+    notes = Review(snapshot, trial_spec).as_dict()["points"][point.id]["symbol_notes"]
+    assert notes[0]["excerpt"] == ["class AccessTemplateCode(StrEnum):", '    TRIAL = "trial"']
+    assert "access.py" not in snapshot.changes
+    assert notes[1] == {"symbol": "ExternalPlan", "meaning": "Тип из клиентской библиотеки."}
+    declaration = point.symbol_notes[0].declaration
+    declaration.path, declaration.side = "obsolete.py", "old"
+    declaration.start_line = declaration.end_line = 1
+    assert Review(snapshot, trial_spec).points[point.id].symbol_notes[0]["excerpt"] == [
+        "LEGACY = True"
+    ]
+    declaration.end_line = 2
+    with pytest.raises(ReviewError, match="declaration of AccessTemplateCode.TRIAL"):
+        Review(snapshot, trial_spec)
+    declaration.side = "new"
+    with pytest.raises(ReviewError, match="No new source"):
+        Review(snapshot, trial_spec)
+
+
+def test_table_declaration_can_exceed_the_focus_limit(repo, spec):
+    rows = ["TEMPLATES = {", *(f"    {i}: {i * 10}," for i in range(48)), "}"]
+    table = repo / "templates.py"
+    table.write_text("\n".join(rows) + "\n")
+    (repo / "logic.py").write_text("from templates import TEMPLATES\nlimit = TEMPLATES[3]\n")
+    snapshot = Snapshot.capture(Git(repo), "HEAD")
+    point = spec.points[0]
+    point.focus = Anchor(path="logic.py", start_line=2, end_line=2)
+    point.context_lines = None
+    declaration = Anchor(path=table.name, start_line=1, end_line=len(rows))
+    point.symbol_notes = [
+        SymbolNote(symbol="TEMPLATES", meaning="Лимиты тарифов.", declaration=declaration)
+    ]
+    assert Review(snapshot, spec).points[point.id].symbol_notes[0]["excerpt"] == rows
+    point.focus = declaration
+    with pytest.raises(ReviewError, match="focus must be 1–25"):
+        Review(snapshot, spec)
+
+
+def test_timeout_does_not_consume_feedback_and_retry_is_idempotent(repo, spec):
+    view = Review(Snapshot.capture(Git(repo), "HEAD"), spec)
+    pending = asyncio.run(view.wait(0.01))
+    assert pending["status"] == "pending"
+    comments = Submission.model_validate(
+        {
+            "outcome": "feedback",
+            "comments": [{"point_id": "test", "kind": "question", "text": "Почему этот статус?"}],
+        }
+    )
+    first = view.submit(comments)
+    assert view.submit(comments) == first == asyncio.run(view.wait(1))
+    assert first["comments"][0]["anchor"]["start_line"] == 131
+    with pytest.raises(ReviewError, match="already submitted"):
+        view.submit(Submission(outcome="cancelled"))

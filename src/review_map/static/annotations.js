@@ -1,0 +1,436 @@
+"use strict";
+
+// The same immutable source range is one conversation, whichever view displayed it.
+class LineNotes {
+  constructor(state, changed) {
+    this.live = state.live;
+    this.finished = state.finished;
+    this.cursor = state.cursor;
+    this.changed = changed;
+    this.messages = new Map();
+    this.drafts = new Map();
+    this.active = new Map();
+    this.collapsed = new Set();
+    this.controller = new AbortController();
+    this.ingest(state.messages);
+    document.addEventListener("click", (ev) => {
+      const pin = ev.target.closest("button.line-pin");
+      if (pin) this.pick(pin, ev.shiftKey);
+    });
+    document.addEventListener("selectionchange", () => this.offerSelection());
+    window.addEventListener("pagehide", () => this.controller.abort());
+    window.addEventListener("pageshow", () => {
+      if (!this.finished && this.controller.signal.aborted) {
+        this.controller = new AbortController();
+        this.watch();
+      }
+    });
+  }
+
+  key(a) { return JSON.stringify([a.path, a.side, a.start_line, a.end_line, ...(a.columns || [])]); }
+  side(s) { return s === "old" ? "Было" : "Стало"; }
+  range(a) { return a.start_line === a.end_line ? `${a.start_line}` : `${a.start_line}–${a.end_line}`; }
+  label(a) { return `${this.side(a.side)} · стр. ${this.range(a)}`; }
+  get unsent() { return [...this.drafts.values()].filter((d) => d.text.trim()); }
+  get sending() { return [...this.drafts.values()].some((d) => d.sending); }
+
+  // One margin entry per source anchor, even if the conversation has several replies.
+  index() {
+    const threads = new Map();
+    const answered = new Set([...this.messages.values()].map((m) => m.reply_to));
+    for (const m of [...this.messages.values()].sort((a, b) => a.seq - b.seq)) {
+      if (m.role !== "user") continue;
+      const key = this.key(m.anchor);
+      if (!threads.has(key)) threads.set(key, {key, anchor: m.anchor, point_id: m.point_id, text: m.text, state: this.live ? "answered" : "saved"});
+      if (this.live && !answered.has(m.id)) threads.get(key).state = "sent";
+    }
+    if (!this.finished) for (const d of this.unsent) {
+      if (!threads.has(d.key)) threads.set(d.key, {key: d.key, anchor: d.anchor, point_id: d.point_id, text: d.text});
+      threads.get(d.key).state = "draft";
+    }
+    return [...threads.values()];
+  }
+
+  reveal(root, item) {
+    const a = item.anchor;
+    if (root?.dataset.notePath !== a.path) return false;
+    for (let n = a.start_line; n <= a.end_line; n++) if (!this.findPin(root, a.side, n)) return false;
+    root.querySelector(`.side-picker button[data-side="${a.side}"]`)?.click();
+    this.collapsed.delete(item.key);
+    const draft = this.drafts.get(item.key);
+    if (draft && !this.finished) this.select(root, a.side, a.start_line, a.end_line, a.columns, draft.quote);
+    else this.paint(root);
+    const block = [...root.querySelectorAll(".thread")].find((el) => el.dataset.key === item.key);
+    if (!block) return false;
+    (block.querySelector("textarea") || block).focus({preventScroll: true});
+    block.scrollIntoView({block: "center", inline: "nearest"});
+    return true;
+  }
+
+  ingest(messages) {
+    let added = false;
+    for (const message of messages) {
+      if (this.messages.has(message.id)) continue;
+      this.messages.set(message.id, message);
+      const k = this.key(message.anchor);
+      if (message.role === "agent") this.collapsed.delete(k);
+      const draft = this.drafts.get(k);
+      if (draft?.id === message.id) {
+        this.drafts.delete(k);
+        for (const [scope, a] of this.active) if (a.key === k) this.active.delete(scope);
+      }
+      added = true;
+    }
+    return added;
+  }
+
+  async watch() {
+    const signal = this.controller.signal;
+    let delay = 600;
+    while (!this.finished && !signal.aborted) {
+      try {
+        const update = await request(`discussion?after=${this.cursor}&wait=1`, {signal});
+        this.cursor = update.cursor;
+        this.finished = update.finished;
+        if (this.ingest(update.messages) || this.finished) this.refresh();
+        delay = 600;
+      } catch {
+        if (signal.aborted || this.finished) return;
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        delay = Math.min(delay * 2, 8000);
+      }
+    }
+  }
+
+  pin(n, side, sign = "") {
+    const el = element("button", undefined, "line-pin");
+    el.type = "button";
+    el.dataset.n = String(n);
+    el.dataset.side = side;
+    el.setAttribute("aria-label", `Обсудить строку ${n}, ${this.side(side)}`);
+    el.title = `Обсудить строку ${n}. Shift-клик — выбрать диапазон.`;
+    el.textContent = String(n);
+    el.dataset.sign = sign;
+    return el;
+  }
+
+  findPin(root, side, n) {
+    return root.querySelector(`.line-pin[data-side="${side}"][data-n="${n}"]`);
+  }
+
+  highlight(root, anchor) {
+    if (!anchor.columns || !window.CSS?.highlights) return;
+    const offset = (code, column) => {
+      let left = Math.max(0, column - Number(code.dataset.indent || 0));
+      const walker = document.createTreeWalker(code, NodeFilter.SHOW_TEXT);
+      let last;
+      while (walker.nextNode()) {
+        const node = walker.currentNode;
+        if (node.parentElement.closest(".end-note")) continue;
+        last = node;
+        const chars = Array.from(node.data);
+        if (left <= chars.length) return [node, chars.slice(0, left).join("").length];
+        left -= chars.length;
+      }
+      return last && [last, last.length];
+    };
+    for (let n = anchor.start_line; n <= anchor.end_line; n++) {
+      const code = this.findPin(root, anchor.side, n)?.closest(".line, .patch-row").querySelector("code");
+      if (!code) continue;
+      const start = offset(code, n === anchor.start_line ? anchor.columns[0] : 0);
+      const end = offset(code, n === anchor.end_line ? anchor.columns[1] : Infinity);
+      if (!start || !end) continue;
+      const range = document.createRange();
+      range.setStart(...start); range.setEnd(...end);
+      root._noteRanges.push(range);
+    }
+  }
+
+  select(root, side, first, last, columns, quote) {
+    const lo = Math.min(first, last), hi = Math.max(first, last);
+    if (hi - lo >= 50) { notice("Для одного комментария выбери до 50 строк."); return; }
+    const anchor = {path: root.dataset.notePath, side, start_line: lo, end_line: hi};
+    if (columns) anchor.columns = columns;
+    const key = this.key(anchor);
+    if (![...this.messages.values()].some((m) => this.key(m.anchor) === key)) {
+      for (let i = lo; i <= hi; i++) {
+        if (!this.findPin(root, side, i)) { notice("Выбери непрерывный фрагмент одной версии файла."); return; }
+      }
+    }
+    const previous = this.active.get(root.id);
+    if (!this.drafts.has(key)) {
+      const draft = first !== last && previous?.pivot === first && this.drafts.get(previous.key);
+      const carry = draft && !draft.sending && previous.anchor.side === side && previous.anchor.path === anchor.path;
+      this.drafts.set(key, {
+        anchor, key, quote, id: crypto.randomUUID().replaceAll("-", ""), point_id: root.dataset.point || null,
+        text: carry ? draft.text : "", kind: carry ? draft.kind : "question",
+      });
+      if (carry) this.drafts.delete(previous.key);
+    }
+    // The same source can be visible in a decision and a test. A draft has one editor.
+    for (const [scope, active] of this.active) if (active.key === key && scope !== root.id) this.active.delete(scope);
+    this.active.set(root.id, {key, anchor, pivot: first});
+    this.collapsed.delete(key);
+    this.refresh();
+    const form = [...root.querySelectorAll(".thread")].find((el) => el.dataset.key === key);
+    form?.querySelector("textarea")?.focus();
+  }
+
+  pick(pin, shift) {
+    const root = pin.closest("[data-note-path]");
+    if (!root) return;
+    const side = pin.dataset.side, n = Number(pin.dataset.n);
+    const a = this.active.get(root.id);
+    if (this.finished) {
+      for (const m of this.messages.values()) {
+        if (m.anchor.path === root.dataset.notePath && m.anchor.side === side && m.anchor.end_line === n) {
+          this.collapsed.delete(this.key(m.anchor));
+        }
+      }
+      this.refresh();
+      return;
+    }
+    const extend = (shift || a?.extending) && a?.anchor.path === root.dataset.notePath && a.anchor.side === side;
+    if (!extend) {
+      const anchored = [...this.unsent, ...this.messages.values()].filter(({anchor}) =>
+        anchor.path === root.dataset.notePath && anchor.side === side && anchor.end_line === n);
+      for (const item of anchored) this.collapsed.delete(this.key(item.anchor));
+      if (anchored.length) {
+        const first = anchored[0];
+        this.select(root, side, first.anchor.start_line, n, first.anchor.columns, first.selection || first.quote);
+        return;
+      }
+    }
+    this.select(root, side, extend ? a.pivot : n, n);
+  }
+
+  offerSelection() {
+    const selection = window.getSelection();
+    const endpoint = (node, offset) => {
+      const code = (node?.nodeType === Node.TEXT_NODE ? node.parentElement : node)?.closest("code");
+      const line = code?.closest(".line, .patch-row");
+      if (!line) return null;
+      const pins = [...line.querySelectorAll(".line-pin")];
+      const before = document.createRange();
+      before.selectNodeContents(code); before.setEnd(node, offset);
+      const fragment = before.cloneContents();
+      fragment.querySelectorAll(".end-note").forEach((el) => el.remove());
+      const indent = Number(code.dataset.indent || 0);
+      const column = indent + Array.from(fragment.textContent).length;
+      return pins.length ? {line, pins, code, indent, column, root: line.closest("[data-note-path]")} : null;
+    };
+    const r = selection?.rangeCount && !selection.isCollapsed ? selection.getRangeAt(0) : null;
+    const start = r && endpoint(r.startContainer, r.startOffset);
+    const end = r && endpoint(r.endContainer, r.endOffset);
+    let offer = null;
+    if (!this.finished && !selection.isCollapsed && start?.root && start.root === end?.root) {
+      const side = ["new", "old"].find((s) => start.pins.some((p) => p.dataset.side === s) && end.pins.some((p) => p.dataset.side === s));
+      if (side) {
+        const first = Number(start.pins.find((p) => p.dataset.side === side).dataset.n);
+        const last = Number(end.pins.find((p) => p.dataset.side === side).dataset.n);
+        const lo = Math.min(first, last), hi = Math.max(first, last);
+        if (hi - lo < 50 && (lo !== hi || start.column < end.column)) {
+          const parts = [];
+          for (let i = lo; i <= hi; i++) {
+            const code = this.findPin(start.root, side, i)?.closest(".line, .patch-row").querySelector("code");
+            if (!code) break;
+            const clone = code.cloneNode(true);
+            clone.querySelector(".end-note")?.remove();
+            const chars = Array.from(clone.textContent);
+            const indent = Number(code.dataset.indent || 0);
+            parts.push(chars.slice(i === lo ? start.column - indent : 0, i === hi ? end.column - indent : undefined).join(""));
+          }
+          if (parts.length === hi - lo + 1) offer = {
+            root: start.root, side, lo, hi, line: end.line, columns: [start.column, end.column],
+            quote: parts.join("\n").slice(0, 2400),
+          };
+        }
+      }
+    }
+    const old = document.querySelector(".selection-action");
+    if (offer && old?._line === offer.line && old._lo === offer.lo && old._side === offer.side && old._cols === String(offer.columns)) return;
+    old?.remove();
+    if (!offer) return;
+    const action = button(`Обсудить ${offer.lo === offer.hi ? `строку ${offer.lo}` : `строки ${offer.lo}–${offer.hi}`}`, () => {
+      window.getSelection().removeAllRanges();
+      action.remove();
+      this.select(offer.root, offer.side, offer.lo, offer.hi, offer.columns, offer.quote);
+    }, "selection-action");
+    action._line = offer.line; action._lo = offer.lo; action._side = offer.side; action._cols = String(offer.columns);
+    action.addEventListener("mousedown", (e) => e.preventDefault());
+    offer.line.after(action);
+  }
+
+  refresh() {
+    for (const root of document.querySelectorAll("[data-note-path]")) this.paint(root);
+    this.changed();
+  }
+
+  paint(root) {
+    root._noteRanges = [];
+    const path = root.dataset.notePath;
+    const active = this.active.get(root.id);
+    const entries = new Map();
+    const entry = (anchor) => {
+      const k = this.key(anchor);
+      if (!entries.has(k)) entries.set(k, {key: k, anchor, messages: []});
+      return entries.get(k);
+    };
+    for (const m of [...this.messages.values()].sort((a, b) => a.seq - b.seq)) {
+      if (m.anchor.path === path) entry(m.anchor).messages.push(m);
+    }
+    for (const d of this.unsent) if (d.anchor.path === path) entry(d.anchor);
+    if (active?.anchor.path === path && !this.finished) entry(active.anchor);
+    const blocks = new Map([...root.querySelectorAll(".thread")].map((el) => [el.dataset.key, el]));
+    for (const pin of root.querySelectorAll(".has-note, .selected-pin")) pin.classList.remove("has-note", "selected-pin");
+    for (const row of root.querySelectorAll(".marked-range")) row.classList.remove("marked-range");
+    for (const t of entries.values()) {
+      const a = t.anchor, pin = this.findPin(root, a.side, a.end_line);
+      if (!pin) continue;
+      if (t.messages.length || this.drafts.get(t.key)?.text) pin.classList.add("has-note");
+      const editing = active?.key === t.key && this.drafts.has(t.key) && !this.finished;
+      if (editing) {
+        pin.classList.add("selected-pin");
+        for (let i = a.start_line; i <= a.end_line; i++) {
+          this.findPin(root, a.side, i)?.closest(".line, .patch-row").classList.add("marked-range");
+        }
+      }
+      if (!editing && (this.collapsed.has(t.key) || !t.messages.length)) continue;
+      this.highlight(root, a);
+      let block = blocks.get(t.key);
+      if (!block) {
+        block = element("section", undefined, "thread");
+        block.tabIndex = -1;
+        block.dataset.key = t.key;
+        block.setAttribute("aria-label", `Обсуждение: ${this.label(a)}`);
+        const head = element("div", undefined, "thread-head");
+        head.append(element("strong", this.label(a)), button("Свернуть", () => {
+          if (this.active.get(root.id)?.key === t.key) this.active.delete(root.id);
+          this.collapsed.add(t.key);
+          this.refresh();
+          pin.focus({preventScroll: true});
+        }, "quiet"));
+        const log = element("div", undefined, "thread-log");
+        log.setAttribute("role", "log");
+        log.setAttribute("aria-live", "polite");
+        block.append(head);
+        const quote = t.messages[0]?.selection || this.drafts.get(t.key)?.quote;
+        if (quote) block.append(element("code", quote.length > 160 ? quote.slice(0, 159) + "…" : quote, "thread-quote"));
+        block.append(log, element("div", undefined, "thread-foot"));
+        pin.closest(".line, .patch-row").after(block);
+      }
+      blocks.delete(t.key);
+      const log = block.querySelector(".thread-log");
+      const order = t.messages.map((m) => m.id).join(":");
+      if (log.dataset.order !== order) {
+        log.dataset.order = order;
+        log.replaceChildren(...t.messages.map((m) => {
+          const bubble = element("div", undefined, `message ${m.role}`);
+          bubble.append(element("strong", m.role === "agent" ? "Агент" : m.kind === "change" ? "Вы · правка" : "Вы"), prose("p", m.text));
+          return bubble;
+        }));
+      }
+      const foot = block.querySelector(".thread-foot");
+      const mode = editing ? "edit" : this.finished ? "finished" : "read";
+      if (foot.dataset.mode !== mode) {
+        foot.dataset.mode = mode;
+        foot.replaceChildren();
+        if (editing) this.form(foot, root, t);
+        if (mode === "read") {
+          const status = element("span", "", "thread-status");
+          foot.append(status, button(this.drafts.get(t.key)?.text ? "Продолжить черновик" : "Уточнить", () => {
+            this.select(root, a.side, a.start_line, a.end_line, a.columns, t.messages[0]?.selection);
+          }, "quiet"));
+        }
+      }
+      const status = foot.querySelector(".thread-status");
+      if (status) {
+        const waiting = t.messages.some((m) => m.role === "user" && !t.messages.some((r) => r.reply_to === m.id));
+        status.textContent = this.live ? (waiting ? "Отправлено агенту" : "") : "Сохранено в локальном ревью";
+      }
+    }
+    for (const block of blocks.values()) block.remove();
+    if (window.CSS?.highlights) {
+      const ranges = [...document.querySelectorAll("[data-note-path]")].flatMap((el) => el._noteRanges || []);
+      CSS.highlights.set("review-note", new Highlight(...ranges));
+    }
+  }
+
+  form(foot, root, thread) {
+    const d = this.drafts.get(thread.key);
+    if (!d) return;
+    const form = element("form", undefined, "inline-form");
+    const input = element("textarea");
+    input.rows = 2; input.maxLength = 2000; input.value = d.text;
+    input.enterKeyHint = this.live ? "send" : "done";
+    input.setAttribute("aria-label", `Комментарий: ${this.label(d.anchor)}`);
+    input.placeholder = this.live ? "Вопрос или замечание к этому коду…" : "Комментарий к этому коду…";
+    const hint = element("small", `Enter — ${this.live ? "отправить" : "сохранить"} · Shift+Enter — новая строка`, "muted");
+    hint.id = `comment-keys-${d.id}`;
+    input.setAttribute("aria-describedby", hint.id);
+    const controls = element("div", undefined, "inline-controls");
+    const kind = element("select");
+    kind.setAttribute("aria-label", "Тип комментария");
+    kind.add(new Option("Вопрос", "question")); kind.add(new Option("Правка", "change"));
+    kind.value = d.kind;
+    const extend = button("Диапазон", () => {
+      this.active.get(root.id).extending = true;
+      extend.textContent = "Нажми последнюю строку";
+    }, "quiet");
+    const discard = button("Отменить", () => {
+      this.drafts.delete(thread.key); this.active.delete(root.id); this.refresh();
+    }, "quiet");
+    const send = element("button", this.live ? "Отправить" : "Сохранить", "primary");
+    send.type = "submit";
+    const error = element("p", d.error || "", "inline-error");
+    error.setAttribute("role", "alert");
+    const explain = button("Объяснить код", () => {
+      d.text = "Что делает выделенный код и почему здесь выбрано это решение?";
+      d.kind = "question"; kind.value = d.kind; input.value = d.text;
+      form.requestSubmit();
+    }, "quiet");
+    const state = () => {
+      input.disabled = kind.disabled = extend.disabled = discard.disabled = Boolean(d.sending);
+      send.disabled = !d.text.trim() || Boolean(d.sending);
+      explain.hidden = !this.live || Boolean(d.text.trim()) || Boolean(d.sending);
+    };
+    kind.onchange = () => { d.kind = kind.value; };
+    input.oninput = () => { d.text = input.value; d.error = ""; error.textContent = ""; state(); this.changed(); };
+    input.onkeydown = (ev) => {
+      if (ev.key !== "Enter" || ev.shiftKey || ev.altKey || ev.isComposing || ev.keyCode === 229) return;
+      ev.preventDefault();
+      if (!ev.repeat && !send.disabled) form.requestSubmit(send);
+    };
+    form.onsubmit = async (ev) => {
+      ev.preventDefault();
+      const promise = this.send(d);
+      state();
+      await promise;
+      error.textContent = d.error || "";
+      state();
+    };
+    state();
+    controls.append(kind, explain, extend, discard, send);
+    form.append(input, controls, hint, error); foot.append(form);
+  }
+
+  async send(d) {
+    if (d.sending || !d.text.trim() || this.finished) return false;
+    d.sending = true; this.changed();
+    try {
+      const data = await request("messages", {
+        method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({id: d.id, point_id: d.point_id, kind: d.kind, anchor: d.anchor, text: d.text.trim()}),
+      });
+      this.ingest([data.message]);
+      this.collapsed.delete(d.key);
+      return true;
+    } catch (err) {
+      d.error = err.message;
+      return false;
+    } finally {
+      d.sending = false;
+      this.refresh();
+    }
+  }
+}

@@ -1,0 +1,26 @@
+[project]
+name = "review-map"
+version = "0.1.0"
+description = "Local, decision-first code review for the agent that wrote the change"
+requires-python = ">=3.12"
+dependencies = ["mcp>=1.20,<2", "pydantic>=2.11,<3"]
+
+[project.scripts]
+review-map = "review_map.__main__:main"
+
+[dependency-groups]
+dev = ["pytest>=8,<10", "ruff>=0.14,<1"]
+browser = ["playwright==1.51.0"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/review_map"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP"]

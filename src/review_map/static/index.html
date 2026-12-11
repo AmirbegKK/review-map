@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Review Map</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="annotations.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <div class="top-inner">
+      <div class="identity">
+        <svg class="brand-mark" aria-hidden="true" width="32" height="32" viewBox="0 0 32 32">
+          <rect width="32" height="32" rx="8" fill="#232b30"/>
+          <path d="M9 23V9h5m-5 11h5c5 0 3-10 8-10" fill="none" stroke="#ffbc86" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>
+          <circle cx="9" cy="23" r="2.5" fill="#fff4e5"/><circle cx="23" cy="10" r="2.6" fill="#ffbc86"/>
+        </svg>
+        <span class="brand">Review Map</span>
+        <span id="session-mode" hidden></span>
+        <button id="atlas-toggle" type="button" aria-label="Путеводитель" aria-controls="atlas" aria-expanded="true" title="Скрыть путеводитель" hidden>
+          <svg aria-hidden="true" width="17" height="17" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4">
+            <rect x="1.5" y="3" width="15" height="12" rx="2"/><path d="M7 3v12"/>
+          </svg>
+          <span>Путеводитель</span>
+        </button>
+      </div>
+      <div class="finish">
+        <button id="send-drafts" class="quiet" type="button" hidden>Отправить черновики</button>
+        <button id="submit" class="primary" type="button" disabled>Завершить ревью</button>
+        <details id="actions">
+          <summary aria-label="Действия ревью" title="Действия ревью"><span aria-hidden="true">···</span></summary>
+          <button id="cancel" type="button" disabled>Отменить ревью</button>
+        </details>
+      </div>
+    </div>
+  </header>
+  <div id="notice" role="status" aria-live="polite">Открываем снимок…</div>
+  <main id="layout" hidden>
+    <aside id="atlas" class="atlas" aria-label="Путеводитель по ревью">
+      <section class="overview" aria-labelledby="map-title">
+        <div class="overview-head">
+          <p id="overview-label" class="overline">Обзор изменения</p>
+          <button id="toggle-summary" type="button" class="quiet" aria-expanded="false" aria-controls="brief" hidden>Показать резюме</button>
+        </div>
+        <h1 id="map-title"></h1>
+        <dl id="brief" hidden>
+          <div><dt>Проблема</dt><dd id="problem"></dd></div>
+          <div><dt>Что изменилось</dt><dd id="outcome"></dd></div>
+        </dl>
+      </section>
+      <details id="route-menu" open>
+        <summary><span>Маршрут ревью</span><span id="small-note-count" hidden></span><span id="route-count" class="count"></span></summary>
+        <nav id="route" aria-label="Решения"></nav>
+        <section id="margin-notes" aria-labelledby="margin-title" hidden>
+          <h2 id="margin-title">На полях <span id="thread-count" class="count"></span></h2>
+          <ul id="note-index"></ul>
+        </section>
+        <details id="inventory" class="inventory">
+          <summary>Снимок и файлы <span id="file-count" class="count"></span></summary>
+          <p id="snapshot-caption" class="muted"></p>
+          <p id="tree-key" class="muted" hidden>В файле есть фрагмент карты</p>
+          <ul id="files" aria-label="Изменённые файлы"></ul>
+          <p id="omitted-files" class="muted" hidden></p>
+        </details>
+      </details>
+    </aside>
+    <section class="reader" aria-label="Текущая точка ревью">
+      <button id="back" class="quiet" type="button" hidden>Назад</button>
+      <div id="point"></div>
+    </section>
+  </main>
+  <dialog id="diff-dialog" aria-labelledby="dialog-title" closedby="any">
+    <div class="dialog-header">
+      <div><span class="overline">Изменения файла</span><h2 id="dialog-title"></h2></div>
+      <button id="close-diff" type="button">Закрыть</button>
+    </div>
+    <div class="patch-modes" role="group" aria-label="Объём патча">
+      <button id="patch-hunks" type="button" aria-pressed="true">Участки изменений</button>
+      <button id="patch-full" type="button" aria-pressed="false">Весь файл</button>
+    </div>
+    <div id="file-paging">
+      <span id="page-caption" aria-live="polite"></span>
+      <button id="prev-page" type="button">← Предыдущий участок</button>
+      <button id="next-page" type="button">Следующий участок →</button>
+    </div>
+    <div id="dialog-code"></div>
+    <details id="raw-patch"><summary>Исходный патч</summary><pre id="raw-code"></pre></details>
+  </dialog>
+</body>
+</html>

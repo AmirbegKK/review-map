@@ -1,0 +1,234 @@
+"""Capture the comparison once, then serve anchors from that immutable view."""
+
+from __future__ import annotations
+
+import os
+import stat
+import subprocess
+from dataclasses import dataclass
+from functools import cached_property
+from pathlib import Path, PurePosixPath
+from uuid import uuid4
+
+from .comparison import LineComparison
+
+MAX_FILE_BYTES = 512 * 1024
+MAX_CAPTURE_BYTES = 8 * 1024 * 1024
+MAX_CHANGED_FILES = 300
+
+
+class ReviewError(ValueError):
+    """An invalid review request that can be corrected by the caller."""
+
+
+@dataclass(frozen=True)
+class Source:
+    text: str | None
+    size: int
+    unavailable: str | None = None
+
+    @classmethod
+    def from_bytes(cls, content: bytes) -> Source:
+        if b"\0" not in content:
+            try:
+                return cls(content.decode("utf-8"), len(content))
+            except UnicodeDecodeError:
+                pass
+        return cls(None, len(content), "binary or non-UTF-8")
+
+    @property
+    def lines(self) -> list[str]:
+        if self.text is None:
+            raise ReviewError(f"Source is unavailable: {self.unavailable}")
+        lines = self.text.split("\n")
+        return lines[:-1] if lines[-1] == "" else lines
+
+
+@dataclass(frozen=True)
+class Change:
+    before: Source | None
+    after: Source | None
+
+    @property
+    def status(self) -> str:
+        if self.before is None:
+            return "added"
+        if self.after is None:
+            return "deleted"
+        return "modified"
+
+    @cached_property
+    def comparison(self) -> LineComparison | None:
+        old = self.before.text if self.before else ""
+        new = self.after.text if self.after else ""
+        if old is None or new is None:
+            return None
+        return LineComparison(old, new)
+
+    def diff(self, path: str, *, full: bool = False) -> str:
+        if self.comparison is None:
+            reasons = {s.unavailable for s in (self.before, self.after) if s and s.unavailable}
+            return f"Text diff unavailable: {', '.join(sorted(reasons))}."
+        return (
+            self.comparison.unified(
+                f"a/{path}" if self.before else "/dev/null",
+                f"b/{path}" if self.after else "/dev/null",
+                full=full,
+            )
+            or "No text difference (empty file or metadata change)."
+        )
+
+
+def valid_path(path: str) -> bool:
+    parsed = PurePosixPath(path)
+    return (
+        bool(parsed.parts)
+        and parsed.as_posix() == path
+        and not parsed.is_absolute()
+        and all(part not in {"..", ".git"} and "\0" not in part for part in parsed.parts)
+        and not any(0xD800 <= ord(char) <= 0xDFFF for char in path)
+    )
+
+
+class Git:
+    def __init__(self, location: Path):
+        self.root = location.resolve()
+        self.root = Path(os.fsdecode(self.run("rev-parse", "--show-toplevel").rstrip(b"\n")))
+
+    def run(self, *args: str) -> bytes:
+        try:
+            result = subprocess.run(
+                ["git", "-C", str(self.root), *args],
+                capture_output=True,
+                check=True,
+                timeout=10,
+            )
+        except subprocess.CalledProcessError as exc:
+            detail = exc.stderr.decode(errors="replace").strip()[:400]
+            raise ReviewError(f"Git could not read this comparison: {detail}") from exc
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ReviewError(f"Could not run git: {exc}") from exc
+        return result.stdout
+
+    def commit(self, ref: str) -> str:
+        return (
+            self.run("rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
+            .decode()
+            .strip()
+        )
+
+    def tree_source(self, commit: str, path: str) -> Source | None:
+        raw = self.run("ls-tree", "-z", commit, "--", f":(literal){path}")
+        if not raw:
+            return None
+        mode, kind, oid = raw.split(b"\t", 1)[0].decode().split()
+        if kind == "commit":
+            return Source(None, 0, "submodule")
+        if kind != "blob":
+            return None
+        size = int(self.run("cat-file", "-s", oid))
+        if size > MAX_FILE_BYTES:
+            return Source(None, size, "file exceeds 512 KiB")
+        if mode == "120000":
+            return Source(None, size, "symlink")
+        return Source.from_bytes(self.run("cat-file", "blob", oid))
+
+    def worktree_source(self, path: str) -> Source | None:
+        file = self.root / path
+        try:
+            parent = file.parent.resolve()
+            if not parent.is_relative_to(self.root):
+                return Source(None, 0, "path leaves the worktree")
+            mode = file.lstat().st_mode
+            if stat.S_ISLNK(mode):
+                return Source(None, 0, "symlink")
+            if not stat.S_ISREG(mode):
+                return Source(None, 0, "not a regular file")
+            # Don't follow a symlink if the file is replaced between lstat and open.
+            fd = os.open(file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode):
+                    return Source(None, 0, "not a regular file")
+                if info.st_size > MAX_FILE_BYTES:
+                    return Source(None, info.st_size, "file exceeds 512 KiB")
+                data = stream.read(MAX_FILE_BYTES + 1)
+            if len(data) > MAX_FILE_BYTES:
+                return Source(None, len(data), "file exceeds 512 KiB")
+            return Source.from_bytes(data)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except (OSError, RuntimeError):
+            return Source(None, 0, "file could not be read")
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    id: str
+    git: Git
+    base: str
+    target: str | None
+    changes: dict[str, Change]
+    omitted_paths: int
+
+    @classmethod
+    def capture(cls, git: Git, base_ref: str, target_ref: str | None = None) -> Snapshot:
+        base = git.commit(base_ref)
+        target = git.commit(target_ref) if target_ref is not None else None
+        refs = [base, target] if target else [base]
+        names = git.run(
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--ignore-submodules=none",
+            *refs,
+            "--",
+        )
+        if target is None:
+            names += git.run("ls-files", "--others", "--exclude-standard", "-z")
+        candidates = {os.fsdecode(path) for path in names.split(b"\0") if path}
+        paths = sorted(filter(valid_path, candidates))
+        if len(paths) > MAX_CHANGED_FILES:
+            raise ReviewError(
+                f"Comparison has over {MAX_CHANGED_FILES} paths; pick a smaller range."
+            )
+
+        changes = {}
+        captured_bytes = 0
+        for path in paths:
+            before = git.tree_source(base, path)
+            after = git.tree_source(target, path) if target else git.worktree_source(path)
+            if before is not None or after is not None:
+                changes[path] = Change(before, after)
+            captured_bytes += sum(s.size for s in (before, after) if s and s.text is not None)
+            if captured_bytes > MAX_CAPTURE_BYTES:
+                raise ReviewError("Comparison exceeds the 8 MiB text budget; pick a smaller range.")
+        return cls(uuid4().hex, git, base, target, changes, len(candidates) - len(paths))
+
+    def source(self, path: str, side: str) -> Source:
+        if not valid_path(path):
+            raise ReviewError(f"Use a repository-relative file path: {path!r}")
+        change = self.changes.get(path)
+        if change is None:
+            # Paths outside the captured change set must resolve to immutable Git blobs.
+            source = self.git.tree_source(
+                self.target or self.base if side == "new" else self.base, path
+            )
+        else:
+            source = change.after if side == "new" else change.before
+        if source is None:
+            raise ReviewError(f"No {side} source for {path}")
+        return source
+
+    def summary(self) -> dict:
+        return {
+            "snapshot_id": self.id,
+            "base": self.base,
+            "target": self.target or "worktree",
+            "changes": [
+                {"path": path, "status": change.status} for path, change in self.changes.items()
+            ],
+            "omitted_paths": self.omitted_paths,
+        }

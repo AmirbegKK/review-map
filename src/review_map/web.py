@@ -1,0 +1,141 @@
+"""Ephemeral loopback HTTP server; stdio remains reserved for MCP."""
+
+from __future__ import annotations
+
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.resources import files
+from threading import Thread
+from urllib.parse import parse_qs, urlsplit
+
+from pydantic import ValidationError
+
+from .review import LineMessage, Store, Submission
+from .snapshot import ReviewError
+
+ASSETS = {
+    "": ("index.html", "text/html"),
+    "app.js": ("app.js", "text/javascript"),
+    "annotations.js": ("annotations.js", "text/javascript"),
+    "style.css": ("style.css", "text/css"),
+}
+
+
+class LocalWeb(ThreadingHTTPServer):
+    def __init__(self, store: Store):
+        super().__init__(("127.0.0.1", 0), Handler)
+        self.store = store
+        self.host = f"127.0.0.1:{self.server_port}"
+        self.origin = f"http://{self.host}"
+
+    def start(self) -> None:
+        self.thread = Thread(target=self.serve_forever, daemon=True, name="review-map-web")
+        self.thread.start()
+
+    def close(self) -> None:
+        self.shutdown()
+        self.server_close()
+        self.thread.join()
+
+    def url(self, rid: str) -> str:
+        return f"{self.origin}/r/{rid}/"
+
+
+class Handler(BaseHTTPRequestHandler):
+    server: LocalWeb
+
+    def setup(self) -> None:
+        self.request.settimeout(10)
+        super().setup()
+
+    def log_message(self, *_args) -> None:
+        # Do not put paths, the session capability or request bodies in logs.
+        return
+
+    def write(self, status: int, body: bytes, content_type: str) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", f"{content_type}; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+            "base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        )
+        self.end_headers()
+        self.wfile.write(body)
+
+    def json(self, status: int, payload: dict) -> None:
+        self.write(status, json.dumps(payload, ensure_ascii=True).encode(), "application/json")
+
+    def do_GET(self) -> None:
+        self.route()
+
+    def do_POST(self) -> None:
+        self.route()
+
+    def route(self) -> None:
+        if self.headers.get("Host") != self.server.host:
+            self.json(403, {"error": "Invalid host."})
+            return
+        if self.command == "POST" and self.headers.get("Origin") != self.server.origin:
+            self.json(403, {"error": "Invalid origin."})
+            return
+        try:
+            url = urlsplit(self.path)
+            prefix, namespace, rid, endpoint = url.path.split("/", 3)
+        except ValueError:
+            self.json(404, {"error": "Review not found; open it again from OpenCode."})
+            return
+        review = self.server.store.find(rid) if prefix == "" and namespace == "r" else None
+        if review is None:
+            self.json(404, {"error": "Review not found; open it again from OpenCode."})
+            return
+        try:
+            query = parse_qs(url.query, max_num_fields=8)
+            if self.command == "GET":
+                if endpoint in ASSETS:
+                    filename, mime = ASSETS[endpoint]
+                    self.write(
+                        200, files("review_map").joinpath("static", filename).read_bytes(), mime
+                    )
+                elif endpoint == "api/map":
+                    self.json(200, review.as_dict())
+                elif endpoint == "api/detail":
+                    self.json(200, review.detail(query["point"][0], query["view"][0]))
+                elif endpoint == "api/diff":
+                    self.json(200, review.diff(query["path"][0], full=query.get("full") == ["1"]))
+                elif endpoint == "api/discussion":
+                    self.json(
+                        200,
+                        review.discussion.read(
+                            int(query.get("after", ["0"])[0]), query.get("wait") == ["1"]
+                        ),
+                    )
+                else:
+                    self.json(404, {"error": "Unknown endpoint."})
+            elif endpoint in {"api/submit", "api/messages"}:
+                if self.headers.get_content_type() != "application/json":
+                    self.json(415, {"error": "Expected JSON."})
+                    return
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 1 <= length <= 512 * 1024:
+                    self.json(413, {"error": "Invalid submission size."})
+                    return
+                body = self.rfile.read(length)
+                if endpoint == "api/messages":
+                    self.json(
+                        200, {"message": review.post_message(LineMessage.model_validate_json(body))}
+                    )
+                else:
+                    self.json(200, review.submit(Submission.model_validate_json(body)))
+            else:
+                self.json(404, {"error": "Unknown endpoint."})
+        except (BrokenPipeError, ConnectionResetError):
+            return  # A browser left while waiting for a discussion update.
+        except (ValidationError, KeyError, ValueError) as exc:
+            message = str(exc) if isinstance(exc, ReviewError) else "Invalid review request."
+            self.json(400, {"error": message})

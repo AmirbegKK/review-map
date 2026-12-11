@@ -1,0 +1,29 @@
+name: Review Map checks
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        python: ["3.12", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --frozen --python "${{ matrix.python }}" --group browser
+      - run: uv run --no-sync ruff check .
+      - run: uv run --no-sync ruff format --check .
+      - run: uv run --no-sync playwright install --with-deps chromium
+      - name: Run all tests, including browser scenarios
+        run: |
+          uv run --no-sync pytest -q --junitxml="$RUNNER_TEMP/tests.xml"
+          python - "$RUNNER_TEMP/tests.xml" <<'PY'
+          import sys
+          from xml.etree import ElementTree
+
+          if ElementTree.parse(sys.argv[1]).find(".//skipped") is not None:
+              sys.exit("The full test suite must run without skips.")
+          PY
