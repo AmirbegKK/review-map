@@ -23,6 +23,31 @@ def test_worktree_and_added_files_are_frozen(repo):
         captured.source("obsolete.py", "new")
 
 
+@pytest.mark.parametrize("attribute,ending", [("text eol=crlf", "\n"), ("-text", "\r\n")])
+def test_capture_respects_git_line_endings(repo, attribute, ending):
+    (repo / ".gitattributes").write_text(f"config.txt {attribute}\n")
+    path = repo / "config.txt"
+    path.write_bytes(b"first\r\nretry=1\r\nlast")
+    git_at(repo, "add", ".gitattributes", path.name)
+    git_at(repo, "commit", "-qm", "Record line endings", "--", ".gitattributes", path.name)
+    path.write_bytes(b"first\r\nretry=2\r\nlast")
+    captured = Snapshot.capture(Git(repo), "HEAD")
+    comparison = captured.changes[path.name].comparison
+    assert comparison.new == ["first" + ending, "retry=2" + ending, "last"]
+    assert [row["changed"] for row in comparison.focus("new", 1, 3)["new"]] == [False, True, False]
+
+    git_at(repo, "commit", "-qm", "Change one setting", "--", path.name)
+    committed = Snapshot.capture(Git(repo), "HEAD^", "HEAD")
+    assert committed.changes[path.name].diff(path.name) == captured.changes[path.name].diff(
+        path.name
+    )
+    if attribute == "-text":
+        path.write_bytes(b"first\nretry=2\nlast")
+        # A real line-ending change in a file marked -text must still be visible.
+        literal = Snapshot.capture(Git(repo), "HEAD").changes[path.name].comparison
+        assert literal.focus("new", 1, 1)["mode"] == "edit"
+
+
 def test_historical_capture_and_literal_paths(repo):
     (repo / "literal[1].py").write_text("PAYLOAD = '<script>'\n")
     git_at(repo, "add", "-A")

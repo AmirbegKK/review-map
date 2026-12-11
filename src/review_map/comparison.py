@@ -4,8 +4,13 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 from difflib import SequenceMatcher
 from functools import cached_property
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from . import ReviewError
 
 type Opcode = tuple[str, int, int, int, int]
 TOKENS = re.compile(r"\w+|\s+|[^\w\s]")
@@ -57,31 +62,54 @@ class LineComparison:
 
     @cached_property
     def opcodes(self) -> list[Opcode]:
-        # Fix identical boundaries before matching: autojunk can otherwise mark even a long,
-        # identical tail as entirely replaced in a file full of repeated lines.
-        prefix = 0
-        a, b = len(self.old), len(self.new)
-        while prefix < min(a, b) and self.old[prefix] == self.new[prefix]:
-            prefix += 1
-        while min(a, b) > prefix and self.old[a - 1] == self.new[b - 1]:
-            a -= 1
-            b -= 1
-        result = [("equal", 0, prefix, 0, prefix)] if prefix else []
-        if a > prefix and b > prefix:
-            matcher = SequenceMatcher(
-                None,
-                self.old[prefix:a],
-                self.new[prefix:b],
-                autojunk=(a - prefix) * (b - prefix) > 1_000_000,
+        old_len, new_len = len(self.old), len(self.new)
+        if self.old == self.new:
+            return [("equal", 0, old_len, 0, new_len)] if old_len else []
+        if not self.old or not self.new:
+            return [("insert" if self.new else "delete", 0, old_len, 0, new_len)]
+
+        # With zero context each Git hunk identifies exactly one edit, even in a file
+        # of repeated lines. Compare the captured bytes, never the current worktree.
+        with TemporaryDirectory(prefix="review-map-diff-") as directory:
+            for name, lines in (("old", self.old), ("new", self.new)):
+                (Path(directory) / name).write_bytes("".join(lines).encode())
+            diff = subprocess.run(
+                [
+                    "git",
+                    "diff",
+                    "--no-index",
+                    "--text",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "-U0",
+                    "--inter-hunk-context=0",
+                    "--",
+                    "old",
+                    "new",
+                ],
+                cwd=directory,
+                capture_output=True,
+                timeout=10,
             )
-            result.extend(
-                (tag, prefix + i, prefix + j, prefix + k, prefix + end)
-                for tag, i, j, k, end in matcher.get_opcodes()
-            )
-        elif a > prefix or b > prefix:
-            result.append(("delete" if b == prefix else "insert", prefix, a, prefix, b))
-        if a < len(self.old):
-            result.append(("equal", a, len(self.old), b, len(self.new)))
+        if diff.returncode != 1:
+            raise ReviewError("Git could not compare the two captured sources.")
+        result = []
+        old_end = new_end = 0
+        for hunk in re.finditer(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", diff.stdout, re.M):
+            old_count, new_count = int(hunk[2] or 1), int(hunk[4] or 1)
+            # A zero-length range starts *after* the numbered line.
+            i = int(hunk[1]) - bool(old_count)
+            k = int(hunk[3]) - bool(new_count)
+            if old_end < i:
+                result.append(("equal", old_end, i, new_end, k))
+            old_end, new_end = i + old_count, k + new_count
+            tag = "replace" if old_count and new_count else "delete" if old_count else "insert"
+            result.append((tag, i, old_end, k, new_end))
+        if not result:
+            raise ReviewError("Git did not return text hunks for the captured sources.")
+        if old_end < old_len:
+            result.append(("equal", old_end, old_len, new_end, new_len))
         return result
 
     def _hunks(self, context: int = 3):
