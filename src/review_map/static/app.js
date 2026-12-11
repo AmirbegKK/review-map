@@ -289,23 +289,25 @@ function drawFilePage() {
 
 async function setPatchMode(full) {
   const file = fileDiff;
+  const entry = current.key;
   const ticket = ++diffRequest;
   try {
     if (full && file.fullText === undefined) {
       const data = await request(`diff?${new URLSearchParams({path: file.path, full: "1"})}`);
-      if (ticket !== diffRequest || file !== fileDiff || !$("diff-dialog").open) return;
+      if (ticket !== diffRequest || entry !== current.key || file !== fileDiff || !$("diff-dialog").open) return;
       file.fullText = data.diff;
       const lines = data.diff.split("\n");
       // Thousands of short lines are inexpensive as one selectable patch, not as gutter buttons.
       file.fullRows = lines.length <= 4000 ? paginatePatch(lines, Infinity)[0] : null;
     }
-    if (file.full === full) return;
+    if (file.full === full) return file;
     const box = $("dialog-code");
     file.scroll[file.full ? "full" : "hunks"] = box.scrollTop;
     file.full = full;
     $("raw-code").textContent = full ? file.fullText : file.text;
     drawFilePage();
     box.scrollTop = file.scroll[full ? "full" : "hunks"];
+    return file;
   } catch (error) {
     if (ticket === diffRequest) notice(error.message);
   }
@@ -336,6 +338,7 @@ async function showDiff(path, focus) {
     $("raw-code").textContent = data.diff;
     drawFilePage();
     if (!$("diff-dialog").open) $("diff-dialog").showModal();
+    return fileDiff;
   } catch (error) {
     if (ticket === diffRequest) notice(error.message);
   }
@@ -402,12 +405,12 @@ async function openThread(item) {
   }
   // A note may belong to the old side outside the excerpt, or to an unmapped file.
   const entry = current.key;
-  await showDiff(a.path, {...a, start_line: a.end_line});
-  if (entry === current.key && $("diff-dialog").open && !notes.reveal($("dialog-code"), item)) {
-    await setPatchMode(true);
-    if (entry === current.key && !notes.reveal($("dialog-code"), item)) {
-      notice("Для этих строк нет видимого фрагмента патча.");
-    }
+  const file = await showDiff(a.path, {...a, start_line: a.end_line});
+  if (!file || file !== fileDiff || entry !== current.key || !$("diff-dialog").open) return;
+  const code = $("dialog-code");
+  if (notes.reveal(code, item)) return;
+  if (await setPatchMode(true) === file && entry === current.key && !notes.reveal(code, item)) {
+    notice("Для этих строк нет видимого фрагмента патча.");
   }
 }
 
