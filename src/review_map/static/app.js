@@ -827,8 +827,8 @@ async function submit(outcome) {
   feedbackState();
   try {
     if (outcome === "drafts") {
-      for (const d of notes.unsent) if (!await notes.send(d)) { notice(d.error || "Черновик не отправлен."); return; }
-      notice("Комментарии отправлены. Ревью остаётся открытым.");
+      await notes.sendBatch();
+      notice("Групповая отправка завершена. Ревью остаётся открытым.");
       return;
     }
     await request("submit", {
