@@ -176,6 +176,40 @@ def test_file_tree_opens_the_correct_patch_for_duplicate_basenames(repo, spec):
         web.close()
 
 
+def test_slow_margin_link_does_not_change_the_next_file(live_review, browser_page):
+    expect = pytest.importorskip("playwright.sync_api").expect
+    review, url = live_review
+    review.post_message(
+        LineMessage(
+            id=uuid4().hex,
+            kind="question",
+            text="Почему удалён файл?",
+            anchor={"path": "obsolete.py", "side": "old", "start_line": 1, "end_line": 1},
+        )
+    )
+    page = browser_page
+    page.goto(url)
+    page.locator("#inventory > summary").click()
+    # Await the click handler including its fallback, not just the first HTTP response.
+    page.evaluate("""() => { const open = openThread;
+        openThread = (item) => (window.threadNavigation = open(item)); }""")
+    pending = []
+    path = "**/api/diff?path=obsolete.py"
+    page.route(path, lambda route: pending.append(route))
+    with page.expect_request(path):
+        page.get_by_role("button", name="Почему удалён файл?", exact=False).click()
+    page.locator("#files").get_by_role("button", name="test_retry.py", exact=False).click()
+    dialog = page.get_by_role("dialog")
+    expect(dialog).to_have_accessible_name("test_retry.py")
+    pending.pop().continue_()
+    page.evaluate("window.threadNavigation")
+    expect(dialog).to_have_accessible_name("test_retry.py")
+    expect(dialog.get_by_role("button", name="Весь файл")).to_have_attribute(
+        "aria-pressed", "false"
+    )
+    expect(page.locator("#notice")).not_to_contain_text("нет видимого фрагмента")
+
+
 def test_full_patch_from_tree_shows_context_and_reopens_a_note_outside_the_hunks(repo, spec):
     pw = pytest.importorskip("playwright.sync_api")
     path = repo / "other.txt"
