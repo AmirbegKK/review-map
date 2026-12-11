@@ -1,13 +1,41 @@
+import os
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from review_map.review import Anchor, MapSpec, SymbolNote
+from review_map.review import Anchor, MapSpec, Store, SymbolNote
+from review_map.snapshot import Git, Snapshot
+from review_map.web import LocalWeb
 
 
 def git_at(repo: Path, *args: str) -> str:
     return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+
+@pytest.fixture
+def live_review(repo, spec):
+    store = Store()
+    snapshot = Snapshot.capture(Git(repo), "HEAD")
+    store.add_snapshot(snapshot)
+    review = store.open(snapshot.id, spec, live=True)
+    web = LocalWeb(store)
+    web.start()
+    try:
+        yield review, web.url(review.id)
+    finally:
+        web.close()
+
+
+@pytest.fixture
+def browser_page():
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as engine:
+        browser = engine.chromium.launch(executable_path=os.environ.get("REVIEW_MAP_CHROMIUM"))
+        try:
+            yield browser.new_page()
+        finally:
+            browser.close()
 
 
 @pytest.fixture
