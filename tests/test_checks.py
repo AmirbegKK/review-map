@@ -392,12 +392,13 @@ def test_other_tab_receives_the_final_check_even_with_a_delayed_poll(live_review
         const read = Response.prototype.json;
         Response.prototype.json = async function() {
             const data = await read.call(this);
-            if (this.url.includes('/api/check?')) requestAnimationFrame(() => window.consumed = data.status);
+            if (this.url.includes('/api/check?'))
+                requestAnimationFrame(() => document.body.dataset.consumed = data.status);
             return data;
         };
     }""")
     route.fulfill(response=stale)
-    page.wait_for_function("window.consumed === 'running'", timeout=5000)
+    expect(page.locator("body")).to_have_attribute("data-consumed", "running")
     expect(status).to_contain_text("Прервана")
 
 
