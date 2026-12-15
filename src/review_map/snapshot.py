@@ -186,6 +186,8 @@ class Snapshot:
     omitted_paths: int
     # On resume, unchanged files cited by the map must also work without a checkout.
     context: dict[str, Source] = field(default_factory=dict)
+    # A resumed MCP session can still read extra blobs at the original commit IDs.
+    resumed: bool = False
 
     @classmethod
     def capture(cls, git: Git, base_ref: str, target_ref: str | None = None) -> Snapshot:

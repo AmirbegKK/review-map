@@ -6,7 +6,6 @@ import re
 from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import InitVar, dataclass, field, replace
-from pathlib import Path
 from threading import Event, Lock
 from typing import TYPE_CHECKING, Annotated, Literal, Self
 from uuid import uuid4
@@ -18,7 +17,7 @@ from .checks import ReviewCheck
 from .coverage import evidence
 from .discussion import MAX_COMMENTS, Discussion
 from .integrity import MapBinding, point_digest
-from .snapshot import MAX_CAPTURE_BYTES, ReviewError, Snapshot
+from .snapshot import MAX_CAPTURE_BYTES, Git, ReviewError, Snapshot
 
 if TYPE_CHECKING:
     from .storage import History, Journal
@@ -269,7 +268,7 @@ class Review:
                 source = context.get(anchor.path) or self.snapshot.source(*key)
                 if anchor.path not in self.snapshot.changes and anchor.path not in context:
                     context_bytes += source.size
-                    if self.snapshot.git is not None and context_bytes > MAX_CAPTURE_BYTES:
+                    if not self.snapshot.resumed and context_bytes > MAX_CAPTURE_BYTES:
                         raise ReviewError(
                             "Unchanged map context exceeds 8 MiB; cite fewer unchanged files."
                         )
@@ -362,7 +361,7 @@ class Review:
             "check": self.check.read(),
             "finished": self.result.done(),
             "saved": self.journal is not None,
-            "resumed": self.snapshot.git is None,
+            "resumed": self.snapshot.resumed,
         }
 
     def detail(self, pid: str, view: str) -> dict:
@@ -528,7 +527,7 @@ class Store:
         if not matches:
             raise ReviewError("Unknown snapshot. Prepare a new snapshot before opening a map.")
         # Two maps of one capture can cite different unchanged files.
-        if len(matches) == 1 or matches[0].git:
+        if len(matches) == 1 or not matches[0].resumed:
             return matches[0]
         context = {path: src for s in matches for path, src in s.context.items()}
         return replace(matches[0], context=context)
@@ -537,7 +536,7 @@ class Store:
         self, sid: str, spec: MapSpec, *, live: bool = False, expected_sha256: str | None = None
     ) -> Review:
         snapshot = self.snapshot(sid)
-        if snapshot.git is None:
+        if snapshot.resumed:
             raise ReviewError("Prepare a fresh snapshot to open a different map.")
         item = Review(snapshot, spec, live=live, expected_sha256=expected_sha256)
         self.register(item)
@@ -551,11 +550,11 @@ class Store:
 
         self._admit(item.id, create)
 
-    def resume(self, rid: str, *, live: bool = False, repo: Path | None = None) -> Review:
+    def resume(self, rid: str, *, live: bool = False, git: Git | None = None) -> Review:
         history = self.history
         if not history:
             raise ReviewError("History is unavailable.")
-        return self._admit(rid, lambda: history.resume(rid, live=live, repo=repo))
+        return self._admit(rid, lambda: history.resume(rid, live=live, git=git))
 
     def _admit(self, rid: str, load: Callable[[], Review]) -> Review:
         # Serialize openings, but keep HTTP lookups available during disk I/O.

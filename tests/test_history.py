@@ -9,6 +9,7 @@ from urllib.error import HTTPError
 from uuid import uuid4
 
 import pytest
+from conftest import git_at
 from test_mcp import collect, open_http, server, tool, worker
 
 from review_map import ReviewError
@@ -57,8 +58,10 @@ def test_snapshot_survives_checkout_removal_and_other_reviews(repo, trial_spec, 
         other.close()
     assert len(history.list(root)) == 7
     assert history.list(root.parent) == []
+    other_repo = tmp_path_factory.mktemp("other-checkout")
+    git_at(other_repo, "init", "-q")
     with pytest.raises(ReviewError, match="не найдено"):
-        history.resume(original.id, repo=root.parent)
+        history.resume(original.id, git=Git(other_repo))
     repo.rename(tmp_path_factory.mktemp("removed") / "checkout")
     resumed = history.resume(original.id)
     assert resumed.reading_material() == before
@@ -467,3 +470,51 @@ def test_unreachable_viewer_after_submission_stays_read_only(repo, spec, browser
         code.get_by_role("button", name="Обсудить строку 2, Стало").click()
         expect(code.get_by_role("textbox")).to_have_count(0)
         expect(page.locator("#submit")).to_be_disabled()
+
+
+def test_resumed_worker_uses_original_git_for_unmapped_callers_and_keeps_citations(
+    repo, spec, tmp_path_factory
+):
+    caller = repo / "caller.py"
+    original = "if should_retry(status): retry()"
+    caller.write_text(original + "\n")
+    git_at(repo, "add", caller.name)
+    git_at(repo, "commit", "-qm", "Add caller", "--", caller.name)
+    store, review = saved_review(repo, spec)
+    assert caller.name not in review.snapshot.context and caller.name not in review.snapshot.changes
+    store.close()
+    caller.write_text("changed after capture\n")
+    git_at(repo, "commit", "-qm", "Change caller", "--", caller.name)
+    caller.write_text("unstaged edit\n")
+    anchor = {"path": caller.name, "side": "new", "start_line": 1, "end_line": 1}
+
+    async def exercise():
+        async with server(repo) as session:
+            rid = {"review_id": review.id}
+            opened = await tool(session, "resume_review", rid)
+            job = opened["independent_review"]
+            worker(job, "report", {"status": "running"})
+            assert open_http(opened["url"] + "api/map")["resumed"]
+            assert worker(job, "source", **anchor)["lines"] == [original]
+            source = {"snapshot_id": opened["snapshot_id"], **anchor}
+            assert (await tool(session, "read_review_source", source))["lines"] == [original]
+            args = {"snapshot_id": opened["snapshot_id"], "map": spec.model_dump(mode="json")}
+            assert (await session.call_tool("open_review_map", args)).isError
+            finding = {
+                "area": "architecture",
+                "priority": "P2",
+                "text": "Стоит проверить вызывающий код.",
+                "anchor": anchor,
+            }
+            worker(job, "report", {"status": "complete", **collect(job), "findings": [finding]})
+            check = (await tool(session, "get_review_check", rid))["check"]
+            assert check["findings"][0]["excerpt"] == [original]
+
+    asyncio.run(exercise())
+    repo.rename(tmp_path_factory.mktemp("removed") / "checkout")
+    offline = History().resume(review.id)
+    with pytest.raises(ReviewError, match="No new source"):
+        offline.snapshot.source(caller.name, "new")
+    result = offline.submit(Submission(outcome="done"))
+    assert result["check"]["findings"][0]["excerpt"] == [original]
+    offline.release()

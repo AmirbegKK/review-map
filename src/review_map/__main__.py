@@ -74,8 +74,8 @@ def make_mcp(git: Git, store: Store, web: LocalWeb, browser: bool) -> FastMCP:
     ) -> dict[str, Any]:
         """Read 1–200 inclusive lines from prepare_review, including unchanged Git files.
 
-        Omit end_line for up to 200 lines. Use old for deletions. After a restart a resumed
-        review includes the changes and unchanged files cited by the map. No working files are read.
+        Omit end_line for up to 200 lines. Use old for deletions. Resumed reviews also allow
+        extra unchanged files if the original Git objects still exist. Never read working files.
         """
         snapshot = store.snapshot(snapshot_id)
         source = await asyncio.to_thread(snapshot.source, path, side)
@@ -149,7 +149,7 @@ def make_mcp(git: Git, store: Store, web: LocalWeb, browser: bool) -> FastMCP:
         For active reviews wait with after=0 to pick up unanswered comments.
         Finished reviews are read-only.
         """
-        review = await asyncio.to_thread(store.resume, review_id, live=True, repo=git.root)
+        review = await asyncio.to_thread(store.resume, review_id, live=True, git=git)
         return {**await present(review), "discussion": review.discussion.read()}
 
     async def present(review: Review) -> dict[str, Any]:

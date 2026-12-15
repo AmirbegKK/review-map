@@ -48,14 +48,19 @@ def interrupted(report: dict) -> dict:
     return {**report, "status": "interrupted", "note": "Проверка прервалась до получения отчёта."}
 
 
-def for_author(report: dict) -> dict:
-    # The author already has read_review_source. Don't repeat all the source lines in MCP.
-    compact = {
-        **report,
-        "findings": [{k: v for k, v in f.items() if k != "excerpt"} for f in report["findings"]],
-    }
+def for_author(report: dict, snapshot: Snapshot) -> dict:
+    # Keep evidence for unchanged callers outside the saved map: the original Git
+    # objects may be gone when the author resumes. All other lines are in history.
+    findings = []
+    for finding in report["findings"]:
+        item = finding.copy()
+        path = item["anchor"]["path"]
+        if path in snapshot.changes or path in snapshot.context:
+            item.pop("excerpt", None)
+        findings.append(item)
+    compact = {**report, "findings": findings}
     if "previous" in report:
-        compact["previous"] = for_author(report["previous"])
+        compact["previous"] = for_author(report["previous"], snapshot)
     return compact
 
 
@@ -94,7 +99,7 @@ class ReviewCheck:
             report = self._report
             if report["status"] == "running":
                 report = {**report, "status": self._status(), **self._coverage.progress()}
-            return for_author(report) if author else report
+            return for_author(report, self._snapshot) if author else report
 
     def dispatch(self, *, retry: bool = False) -> str | None:
         with self._lock:
@@ -112,8 +117,12 @@ class ReviewCheck:
                     "status": "not_started",
                     "findings": [],
                 }
-                # Bound history to one usable fallback if a replacement fails or is interrupted.
-                previous = old if status in {"complete", "partial"} else old.get("previous")
+                # A partial attempt must never push a complete report out of the fallback slot.
+                previous = old.get("previous")
+                if status in {"complete", "partial"} and (
+                    not previous or previous["status"] != "complete"
+                ):
+                    previous = old
                 if previous:
                     new["previous"] = {k: v for k, v in previous.items() if k != "previous"}
                 self._save(report=new)
@@ -182,7 +191,7 @@ class ReviewCheck:
         # submission must leave the worker running, even if the browser retries later.
         with self._lock:
             report = interrupted(self._report)
-            yield for_author(report)
+            yield for_author(report, self._snapshot)
             self._report = report
 
 

@@ -37,7 +37,7 @@ def _material(snapshot: Snapshot) -> tuple[SourceIndex, dict[str, bytes]]:
 
 
 def prepare(snapshot: Snapshot, directory: Path) -> dict:
-    if snapshot.git is None:
+    if snapshot.resumed or snapshot.git is None:
         raise ReviewError("Prepare a new comparison from Git.")
     if directory.resolve().is_relative_to(snapshot.git.root):
         raise ReviewError("Prepare sources outside the reviewed checkout.")

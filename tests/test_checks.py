@@ -212,7 +212,13 @@ def test_mcp_retry_is_isolated_and_preserves_a_report_on_failure(repo, spec):
             assert "independent_review" not in await tool(session, "resume_review", rid)
             worker(old, "report", {"status": "running"})
             assert (await session.call_tool("retry_review_check", rid)).isError
-            complete = {"status": "complete", **collect(old)}
+            blocker = {
+                "area": "correctness",
+                "priority": "P1",
+                "text": "Нельзя удалять правило без миграции.",
+                "anchor": {"path": "obsolete.py", "side": "old", "start_line": 1, "end_line": 1},
+            }
+            complete = {"status": "complete", "findings": [blocker], **collect(old)}
             worker(old, "report", complete)
             final = await tool(session, "get_review_check", rid)
             assert final["check"]["status"] == "complete"
@@ -225,10 +231,13 @@ def test_mcp_retry_is_isolated_and_preserves_a_report_on_failure(repo, spec):
                 with pytest.raises(HTTPError) as denied:
                     worker(job, "report", complete)
                 assert denied.value.code == status
-            worker(new, "report", {"status": "failed", "note": "Прервано"})
+            worker(new, "report", {"status": "partial", "note": "Удаление не проверено"})
+            third = (await tool(session, "retry_review_check", rid))["independent_review"]
+            worker(third, "report", {"status": "failed", "note": "Прервано"})
             failed = (await tool(session, "get_review_check", rid))["check"]
-            assert failed["attempt"] == 2 and failed["previous"] == final["check"]
-            assert new["worker_key"] not in json.dumps(failed)
+            assert failed["attempt"] == 3 and failed["previous"] == final["check"]
+            assert failed["previous"]["findings"] == [blocker]
+            assert third["worker_key"] not in json.dumps(failed)
             url = opened["url"]
             open_http(
                 url + "api/submit",

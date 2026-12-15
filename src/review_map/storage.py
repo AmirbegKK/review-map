@@ -15,7 +15,7 @@ from threading import Lock
 
 from . import ReviewError
 from .review import MapSpec, Review
-from .snapshot import Change, Snapshot, Source
+from .snapshot import Change, Git, Snapshot, Source
 
 
 def _pack(snapshot: Snapshot) -> bytes:
@@ -30,14 +30,14 @@ def _pack(snapshot: Snapshot) -> bytes:
     return zlib.compress(json.dumps(data, ensure_ascii=False).encode(), level=1)
 
 
-def _unpack(blob: bytes) -> Snapshot:
+def _unpack(blob: bytes, git: Git | None) -> Snapshot:
     data = json.loads(zlib.decompress(blob))
     changes = {
         path: Change(**{side: Source(**s) if s else None for side, s in pair.items()})
         for path, pair in data.pop("changes").items()
     }
     context = {path: Source(**s) for path, s in data.pop("context").items()}
-    return Snapshot(git=None, changes=changes, context=context, **data)
+    return Snapshot(git=git, resumed=True, changes=changes, context=context, **data)
 
 
 class Journal:
@@ -153,19 +153,20 @@ class History:
             journal.close()
             raise
 
-    def resume(self, rid: str, *, live: bool = False, repo: Path | None = None) -> Review:
+    def resume(self, rid: str, *, live: bool = False, git: Git | None = None) -> Review:
         journal = Journal(self, rid)
         try:
+            repo = str(git.root) if git else None
             with self.connect() as db:
                 row = db.execute(
                     "SELECT * FROM reviews JOIN material USING(id) "
                     "WHERE id=? AND (? IS NULL OR repo=?)",
-                    (rid, str(repo) if repo else None, str(repo)),
+                    (rid, repo, repo),
                 ).fetchone()
             if not row:
                 raise ReviewError("Ревью не найдено.")
             review = Review(
-                _unpack(row["snapshot"]),
+                _unpack(row["snapshot"], git),
                 MapSpec.model_validate_json(row["spec"]),
                 id=rid,
                 live=live,
