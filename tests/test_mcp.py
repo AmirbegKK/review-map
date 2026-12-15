@@ -22,7 +22,7 @@ async def tool(session, name, args):
 
 
 async def run_review(repo, spec, interactions, author=None):
-    env = {key: os.environ[key] for key in ("PATH", "HOME") if key in os.environ}
+    env = {key: os.environ[key] for key in ("PATH", "HOME", "REVIEW_MAP_HOME") if key in os.environ}
     params = StdioServerParameters(
         command=sys.executable,
         args=["-m", "review_map", "serve", "--repo", str(repo), "--no-browser"],

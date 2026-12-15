@@ -59,7 +59,13 @@ summary::-webkit-details-marker { display: none; }
 #actions { position: relative; }
 #actions summary { display: grid; place-items: center; width: 32px; height: 34px; font-weight: 800; font-size: 20px; line-height: 1; }
 #actions[open] summary, #actions summary:hover { background: var(--rust-wash); border-radius: 6px; }
-#cancel { position: absolute; z-index: 3; inset: calc(100% + 8px) 0 auto auto; white-space: nowrap; padding: 9px 15px; background: var(--paper); box-shadow: 0 5px 20px #232b301c; }
+.action-menu { position: absolute; z-index: 3; inset: calc(100% + 8px) 0 auto auto; display: grid; width: max-content; padding: 4px; background: var(--paper); box-shadow: 0 5px 20px #232b301c; border-radius: 6px; border: 1px solid var(--rule); }
+.action-menu button { border: 0; padding: 9px 12px; }
+.action-menu button:hover { background: var(--rust-wash); }
+#save-state { font-size: 12px; color: var(--teal); opacity: 1; }
+#save-state:not(:disabled) { color: var(--rust); background: var(--rust-wash); }
+#resumed { padding: 6px var(--edge); color: var(--teal); background: #e6efe8; }
+#review-id { font: 11px/1.5 var(--mono); overflow-wrap: anywhere; user-select: all; }
 #notice:empty { display: none; }
 #unverified-map, #notice:not(:empty) { padding: 8px var(--edge); color: #61351e; background: #f4e5d2; }
 #layout { display: grid; grid-template-columns: clamp(195px, 16.5vw, 244px) minmax(0, 1fr); gap: clamp(14px, 1.3vw, 24px); align-items: start; padding: 0 var(--edge) 40px; }
@@ -336,6 +342,7 @@ dialog::backdrop { background: rgb(21 27 31 / .65); }
   .brand-mark, #atlas-toggle span { display: none; }
   #atlas-toggle { grid-area: 1 / 1 / span 2; margin: 0; width: 33px; height: 34px; padding: 0; justify-content: center; }
   .finish { gap: 5px; }
+  #save-state { font-size: 11px; padding: 2px 3px; }
   #session-mode { font-size: 11px; line-height: 1.1; border: 0; padding: 0; margin: 0; }
   #submit { min-height: 32px; padding-inline: 8px; font-size: 12px; }
   #actions summary { width: 25px; }

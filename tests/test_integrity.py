@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import subprocess
 import sys
 
@@ -138,6 +139,7 @@ def test_mcp_author_reads_and_binds_the_original_snapshot_after_local_edits(repo
         params = StdioServerParameters(
             command=sys.executable,
             args=["-m", "review_map", "serve", "--repo", str(repo), "--no-browser"],
+            env={"REVIEW_MAP_HOME": os.environ["REVIEW_MAP_HOME"]},
         )
         async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
             await session.initialize()

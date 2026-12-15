@@ -9,16 +9,22 @@ function setRangeMode(toggle, enabled) {
 
 // The same immutable source range is one conversation, whichever view displayed it.
 class LineNotes {
-  constructor(state, changed) {
+  constructor(state, changed, saveDrafts) {
     this.live = state.live;
+    this.limit = state.limit;
     this.finished = state.finished;
     this.cursor = state.cursor;
     this.changed = changed;
+    this.saveDrafts = saveDrafts;
     this.messages = new Map();
     this.drafts = new Map();
     this.active = new Map();
     this.collapsed = new Set();
     this.controller = new AbortController();
+    for (const draft of state.reader?.drafts || []) {
+      const key = this.key(draft.anchor);
+      this.drafts.set(key, {...draft, key});
+    }
     this.ingest(state.messages);
     document.addEventListener("click", (ev) => {
       const pin = ev.target.closest("button.line-pin");
@@ -40,6 +46,17 @@ class LineNotes {
   label(a) { return `${this.side(a.side)} · стр. ${this.range(a)}`; }
   get unsent() { return [...this.drafts.values()].filter((d) => d.text.trim()); }
   get sending() { return [...this.drafts.values()].some((d) => d.sending); }
+
+  get full() {
+    const sent = [...this.messages.values()].filter((m) => m.role === "user").length;
+    return sent + this.unsent.length >= this.limit;
+  }
+
+  canWrite(draft) {
+    if (draft?.text.trim() || !this.full) return true;
+    notice(`Лимит ревью — ${this.limit} комментариев вместе с черновиками. Можно изменить или удалить черновик.`);
+    return false;
+  }
 
   // One margin entry per source anchor, even if the conversation has several replies.
   index() {
@@ -79,6 +96,7 @@ class LineNotes {
     for (const message of messages) {
       const k = this.key(message.anchor);
       const draft = this.drafts.get(k);
+      if (draft?.id === message.id) draft.attempt = {text: message.text, kind: message.kind};
       if (draft?.id === message.id && draft.text.trim() === message.text && draft.kind === message.kind) {
         this.drafts.delete(k);
         for (const [scope, a] of this.active) if (a.key === k) this.active.delete(scope);
@@ -155,6 +173,7 @@ class LineNotes {
   }
 
   select(root, side, first, last, {columns, quote, extend = false} = {}) {
+    if (this.finishing || this.finished) return;
     const lo = Math.min(first, last), hi = Math.max(first, last);
     if (hi - lo >= 50) { notice("Для одного комментария выбери до 50 строк."); return; }
     const anchor = {path: root.dataset.notePath, side, start_line: lo, end_line: hi};
@@ -169,8 +188,9 @@ class LineNotes {
     if (toggle) setRangeMode(toggle, false);
     const previous = this.active.get(root.id);
     const previousDraft = this.drafts.get(previous?.key);
+    const carry = extend && previousDraft && !previousDraft.sending && !this.drafts.has(key);
+    if (!this.canWrite(carry ? previousDraft : this.drafts.get(key))) return;
     if (!this.drafts.has(key)) {
-      const carry = extend && previousDraft && !previousDraft.sending;
       this.drafts.set(key, {
         anchor, key, quote, id: crypto.randomUUID().replaceAll("-", ""), point_id: root.dataset.point || null,
         text: carry ? previousDraft.text : "", kind: carry ? previousDraft.kind : "question",
@@ -207,6 +227,10 @@ class LineNotes {
       for (const item of anchored) this.collapsed.delete(this.key(item.anchor));
       if (anchored.length) {
         const first = anchored[0];
+        if (first.role && this.full) {
+          this.paint(root);
+          return;
+        }
         this.select(root, side, first.anchor.start_line, n, {columns: first.anchor.columns, quote: first.selection || first.quote});
         return;
       }
@@ -233,7 +257,7 @@ class LineNotes {
     const start = r && endpoint(r.startContainer, r.startOffset);
     const end = r && endpoint(r.endContainer, r.endOffset);
     let offer = null;
-    if (!this.finished && !selection.isCollapsed && start?.root && start.root === end?.root) {
+    if (!this.finishing && !this.finished && !selection.isCollapsed && start?.root && start.root === end?.root) {
       const side = ["new", "old"].find((s) => start.pins.some((p) => p.dataset.side === s) && end.pins.some((p) => p.dataset.side === s));
       if (side) {
         const first = Number(start.pins.find((p) => p.dataset.side === side).dataset.n);
@@ -343,7 +367,7 @@ class LineNotes {
       }
       const foot = block.querySelector(".thread-foot");
       let mode = this.finished ? "finished" : "read";
-      if (editing) mode = draft.sending ? "sending" : "edit";
+      if (editing) mode = draft.sending || this.finishing ? "sending" : "edit";
       if (foot.dataset.mode !== mode) {
         foot.dataset.mode = mode;
         foot.replaceChildren();
@@ -396,16 +420,20 @@ class LineNotes {
     const error = element("p", d.error || "", "inline-error");
     error.setAttribute("role", "alert");
     const explain = button("Объяснить код", () => {
+      if (!this.canWrite(d)) return;
       d.text = "Что делает выделенный код и почему здесь выбрано это решение?";
       d.kind = "question"; kind.value = d.kind; input.value = d.text;
       form.requestSubmit();
     }, "quiet");
     const state = () => {
-      input.disabled = kind.disabled = extend.disabled = discard.disabled = Boolean(d.sending);
-      send.disabled = !d.text.trim() || Boolean(d.sending);
-      explain.hidden = !this.live || Boolean(d.text.trim()) || Boolean(d.sending);
+      const locked = Boolean(d.sending || this.finishing);
+      input.disabled = kind.disabled = extend.disabled = discard.disabled = locked;
+      send.disabled = !d.text.trim() || locked;
+      explain.hidden = !this.live || Boolean(d.text.trim()) || locked;
     };
-    kind.onchange = () => { d.kind = kind.value; };
+    kind.onchange = () => { d.kind = kind.value; this.changed(); };
+    // Another visible editor may have taken the last slot since this one was opened.
+    input.onbeforeinput = (ev) => { if (!this.canWrite(d)) ev.preventDefault(); };
     input.oninput = () => { d.text = input.value; d.error = ""; error.textContent = ""; state(); this.changed(); };
     input.onkeydown = (ev) => {
       if (ev.key !== "Enter" || ev.shiftKey || ev.altKey || ev.isComposing || ev.keyCode === 229) return;
@@ -431,7 +459,7 @@ class LineNotes {
   }
 
   async send(d) {
-    if (d.sending || !d.text.trim() || this.finished) return false;
+    if (d.sending || !d.text.trim() || this.finished || this.finishing) return false;
     const text = d.text.trim();
     // A missing receipt is not proof of failure. Only an identical retry may reuse its ID.
     if (d.attempt && (d.attempt.text !== text || d.attempt.kind !== d.kind)) {
@@ -441,6 +469,8 @@ class LineNotes {
     d.sending = true;
     this.refresh();
     try {
+      // Persist the attempt ID before delivery, so a lost response can be retried after restart.
+      await this.saveDrafts();
       const data = await request("messages", {
         method: "POST", headers: {"Content-Type": "application/json"},
         body: JSON.stringify({id: d.id, point_id: d.point_id, anchor: d.anchor, ...d.attempt}),

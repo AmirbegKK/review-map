@@ -2,7 +2,25 @@ from uuid import uuid4
 
 import pytest
 
-from review_map.review import LineMessage
+from review_map.review import Checkpoint, LineMessage
+
+
+def hold_requests(page, path):
+    # Playwright's request event can precede the route handler, especially after an autosave.
+    expect = pytest.importorskip("playwright.sync_api").expect
+    held = []
+
+    def intercept(route):
+        held.append(route)
+        page.evaluate("count => document.body.dataset.held = count", len(held))
+
+    page.route(path, intercept)
+
+    def wait_for_route(index):
+        expect(page.locator("body")).to_have_attribute("data-held", str(index + 1))
+        return held[index]
+
+    return wait_for_route
 
 
 def test_opening_a_thread_does_not_extend_a_draft(live_review, browser_page):
@@ -73,14 +91,13 @@ def test_bulk_send_locks_editor_and_restores_draft_on_failure(
     code.get_by_role("button", name="Диапазон").click()
     if leave_point:
         page.get_by_role("button", name="Откуда приходит статус", exact=False).click()
-    held = []
-    page.route("**/api/messages", lambda route: held.append(route))
+    held = hold_requests(page, "**/api/messages")
     bulk = page.get_by_role("button", name="Отправить черновики")
-    with page.expect_request("**/api/messages"):
-        bulk.click()
+    bulk.click()
+    first = held(0)
     if not leave_point:
         expect(editor).to_be_disabled()
-    held.pop().fulfill(status=503, json={"error": "Попробуйте ещё раз"})
+    first.fulfill(status=503, json={"error": "Попробуйте ещё раз"})
     expect(page.locator("#notice")).to_contain_text("Попробуйте ещё раз")
     if leave_point:
         page.go_back()
@@ -92,10 +109,10 @@ def test_bulk_send_locks_editor_and_restores_draft_on_failure(
     expect(editor).to_have_value("")
     code.get_by_role("button", name="Обсудить строку 2, Стало").click()
     editor.fill("Уточнённая версия")
-    with page.expect_request("**/api/messages"):
-        bulk.click()
+    bulk.click()
+    retry = held(1)
     expect(editor).to_be_disabled()
-    held.pop().continue_()
+    retry.continue_()
     expect(editor).to_have_count(0)
     assert [m["text"] for m in review.discussion.read()["messages"]] == ["Уточнённая версия"]
 
@@ -137,19 +154,115 @@ def test_batch_status_does_not_claim_a_concurrent_send_failed(live_review, brows
     for n in (2, 3):
         source.get_by_role("button", name=f"Обсудить строку {n}, Стало").click()
         source.get_by_role("textbox").fill(f"Строка {n}")
-    path = "**/api/messages"
-    held = []
-    page.route(path, lambda route: held.append(route))
-    with page.expect_request(path):
-        page.get_by_role("button", name="Отправить черновики").click()
-    with page.expect_request(path):
-        source.get_by_role("textbox").press("Enter")
-    held[0].continue_()
+    held = hold_requests(page, "**/api/messages")
+    page.get_by_role("button", name="Отправить черновики").click()
+    first = held(0)
+    source.get_by_role("textbox").press("Enter")
+    second = held(1)
+    first.continue_()
     notice = page.locator("#notice")
     expect(notice).to_have_text("Групповая отправка завершена. Ревью остаётся открытым.")
-    held[1].continue_()
+    second.continue_()
     expect(page.get_by_role("button", name="Завершить ревью")).to_be_enabled()
     assert [m["text"] for m in review.discussion.read()["messages"]] == ["Строка 2", "Строка 3"]
+
+
+def test_finishing_locks_even_empty_editors_until_the_server_replies(live_review, browser_page):
+    expect = pytest.importorskip("playwright.sync_api").expect
+    _, url = live_review
+    page = browser_page
+    page.goto(url)
+    code = page.locator("#source")
+    code.get_by_role("button", name="Обсудить строку 2, Стало").click()
+    held = hold_requests(page, "**/api/submit")
+    page.locator("#submit").click()
+    pending = held(0)
+    expect(code.get_by_role("textbox")).to_be_disabled()
+    code.get_by_role("button", name="Обсудить строку 3, Стало").click()
+    expect(code.get_by_role("textbox")).to_have_accessible_name("Комментарий: Стало · стр. 2")
+    pending.fulfill(status=400, json={"error": "Повторите попытку"})
+    expect(code.get_by_role("textbox")).to_be_enabled()
+
+
+def test_reload_recovers_keystrokes_during_a_pending_save(live_review, browser_page):
+    expect = pytest.importorskip("playwright.sync_api").expect
+    review, url = live_review
+    page = browser_page
+    page.goto(url)
+    code = page.locator("#source")
+    code.get_by_role("button", name="Обсудить строку 2, Стало").click()
+    editor = code.get_by_role("textbox")
+    page.evaluate("() => journal.writing")
+    page.route("**/api/reader", lambda route: route.abort(), times=1)
+    editor.fill("Не доставлено")
+    expect(page.locator("#save-state")).to_contain_text("Не сохранено")
+    page.reload()
+    expect(editor).to_have_value("Не доставлено")
+    page.evaluate("() => journal.writing")
+    assert review.as_dict()["discussion"]["reader"]["drafts"][0]["text"] == "Не доставлено"
+
+
+def test_full_queue_allows_edits_and_delivery_but_no_extra_draft(live_review, browser_page):
+    expect = pytest.importorskip("playwright.sync_api").expect
+    review, url = live_review
+    drafts = [
+        {
+            "id": uuid4().hex,
+            "kind": "question",
+            "text": f"Вопрос {n}",
+            "point_id": "test",
+            "anchor": {"path": "test_retry.py", "start_line": n, "end_line": n},
+        }
+        for n in range(1, 41)
+    ]
+    review.checkpoint(Checkpoint(revision=1, drafts=drafts))
+    page = browser_page
+    page.goto(url + "#test")
+    page.get_by_role("button", name="Файл", exact=True).click()
+    code = page.locator("#source")
+    code.get_by_role("button", name="Обсудить строку 41, Стало").click()
+    expect(page.locator("#notice")).to_contain_text("Лимит ревью — 40")
+    expect(code.get_by_role("textbox")).to_have_count(0)
+    code.get_by_role("button", name="Обсудить строку 40, Стало").click()
+    editor = code.get_by_role("textbox")
+    editor.fill("Исправленный вопрос")
+    editor.press("Enter")
+    expect(code.locator(".message.user")).to_contain_text("Исправленный вопрос")
+    code.get_by_role("button", name="Обсудить строку 41, Стало").click()
+    expect(editor).to_have_count(0)
+    assert len(review.as_dict()["discussion"]["reader"]["drafts"]) == 39
+    code.get_by_role("button", name="Свернуть", exact=True).click()
+    expect(code.locator(".message.user")).to_have_count(0)
+    code.get_by_role("button", name="Обсудить строку 40, Стало").click()
+    expect(code.locator(".message.user")).to_contain_text("Исправленный вопрос")
+    expect(editor).to_have_count(0)
+
+
+def test_slow_patch_restore_cannot_swallow_an_edit(live_review, browser_page):
+    expect = pytest.importorskip("playwright.sync_api").expect
+    review, url = live_review
+    page = browser_page
+    page.goto(url)
+    code = page.locator("#source")
+    code.get_by_role("button", name="Обсудить строку 2, Стало").click()
+    editor = code.locator("textarea")
+    editor.fill("До перезагрузки")
+    page.get_by_role("button", name="Изменения файла").click()
+    expect(page.get_by_role("dialog")).to_be_visible()
+    page.evaluate("() => journal.writing")
+    held = hold_requests(page, "**/api/diff?path=logic.py")
+    page.reload()
+    patch = held(0)
+    editor.focus()
+    page.keyboard.type("early")
+    expect(editor).to_have_value("До перезагрузки")
+    expect(page.locator("#save-state")).not_to_have_text("Сохранено")
+    patch.continue_()
+    page.locator("#close-diff").click()
+    editor.fill("После восстановления")
+    page.evaluate("() => journal.writing")
+    (draft,) = review.as_dict()["discussion"]["reader"]["drafts"]
+    assert draft["text"] == "После восстановления"
 
 
 @pytest.mark.parametrize("retry_text", ["Первая версия", "Дополненная версия"])

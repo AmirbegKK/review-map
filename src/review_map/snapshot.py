@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import stat
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
@@ -179,11 +179,13 @@ class Git:
 @dataclass(frozen=True)
 class Snapshot:
     id: str
-    git: Git
+    git: Git | None
     base: str
     target: str | None
     changes: dict[str, Change]
     omitted_paths: int
+    # On resume, unchanged files cited by the map must also work without a checkout.
+    context: dict[str, Source] = field(default_factory=dict)
 
     @classmethod
     def capture(cls, git: Git, base_ref: str, target_ref: str | None = None) -> Snapshot:
@@ -226,10 +228,12 @@ class Snapshot:
             raise ReviewError(f"Use a repository-relative file path: {path!r}")
         change = self.changes.get(path)
         if change is None:
-            # Paths outside the captured change set must resolve to immutable Git blobs.
-            source = self.git.tree_source(
-                self.target or self.base if side == "new" else self.base, path
-            )
+            source = self.context.get(path)
+            if source is None and self.git is not None:
+                # Unchanged paths can only come from immutable Git blobs.
+                source = self.git.tree_source(
+                    self.target or self.base if side == "new" else self.base, path
+                )
         else:
             source = change.after if side == "new" else change.before
         if source is None:

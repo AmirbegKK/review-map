@@ -37,6 +37,8 @@ def _material(snapshot: Snapshot) -> tuple[SourceIndex, dict[str, bytes]]:
 
 
 def prepare(snapshot: Snapshot, directory: Path) -> dict:
+    if snapshot.git is None:
+        raise ReviewError("Prepare a new comparison from Git.")
     if directory.resolve().is_relative_to(snapshot.git.root):
         raise ReviewError("Prepare sources outside the reviewed checkout.")
     directory.mkdir(mode=0o700)
@@ -90,7 +92,11 @@ def validate(review: Review, output: Path | None) -> dict:
         if not spec.binding:
             raise ReviewError("To bind a draft, supply the original --prepared directory.")
         snapshot = review.snapshot
-        if snapshot.target is None and output.resolve().is_relative_to(snapshot.git.root):
+        if (
+            snapshot.target is None
+            and snapshot.git
+            and output.resolve().is_relative_to(snapshot.git.root)
+        ):
             raise ReviewError("Save the map outside the worktree it describes.")
         with output.open("x", encoding="utf-8") as file:
             file.write(spec.model_dump_json(indent=2, exclude_none=True) + "\n")

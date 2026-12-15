@@ -16,8 +16,9 @@ from pydantic import Field
 from .authoring import load_review, prepare, validate
 from .checks import REVIEW_TASK
 from .integrity import Digest
-from .review import AuthoredMap, MapSpec, SnapshotID, Store
+from .review import AuthoredMap, MapSpec, Review, SnapshotID, Store
 from .snapshot import Git, ReviewError, Snapshot
+from .storage import History
 from .web import LocalWeb
 
 
@@ -29,7 +30,8 @@ def make_mcp(git: Git, store: Store, web: LocalWeb, browser: bool) -> FastMCP:
             "Start by explaining why the change was needed and the concrete outcome in plain language. "
             "Prepare a snapshot. Read code via read_review_source, not the current workspace. "
             "Author one point per behavior decision, not per file. Use create_review_map with "
-            "the prepared sha256 for new drafts. Use open_review_map only for saved maps. "
+            "the prepared sha256 for new drafts. Use open_review_map only for saved JSON maps. "
+            "To continue a previous review use list_reviews and resume_review instead. "
             "Use point.symbol_notes to explain domain types, enum values and the constants or "
             "lookup tables that determine behavior, with declarations from the snapshot. "
             "Link supporting functions and tests by exact ranges; keep them out of the main route. "
@@ -41,7 +43,8 @@ def make_mcp(git: Git, store: Store, web: LocalWeb, browser: bool) -> FastMCP:
             "delegation is unavailable, say so and leave the check unstarted. "
             "Wait for inline messages using wait_review_feedback(after=0). "
             "Answer each message with reply_to_comment in the SAME browser thread, and wait again "
-            "with the returned cursor until the reviewer finishes. A pending wait is not completion."
+            "with the returned cursor until the reviewer finishes or pauses. "
+            "A pending wait is not completion."
         ),
     )
 
@@ -70,7 +73,8 @@ def make_mcp(git: Git, store: Store, web: LocalWeb, browser: bool) -> FastMCP:
     ) -> dict[str, Any]:
         """Read 1–200 inclusive lines from prepare_review, including unchanged Git files.
 
-        Omit end_line for up to 200 lines. Use old for deletions. No working files are read.
+        Omit end_line for up to 200 lines. Use old for deletions. After a restart a resumed
+        review includes the changes and unchanged files cited by the map. No working files are read.
         """
         snapshot = store.snapshot(snapshot_id)
         source = await asyncio.to_thread(snapshot.source, path, side)
@@ -113,7 +117,14 @@ def make_mcp(git: Git, store: Store, web: LocalWeb, browser: bool) -> FastMCP:
         For an external definition omit the anchor rather than guessing.
         Do not send a point per changed file or invent rationale.
         """
-        return await present(snapshot_id, MapSpec(**draft.model_dump()), expected_sha256)
+        review = await asyncio.to_thread(
+            store.open,
+            snapshot_id,
+            MapSpec(**draft.model_dump()),
+            live=True,
+            expected_sha256=expected_sha256,
+        )
+        return await present(review)
 
     @mcp.tool()
     async def open_review_map(snapshot_id: SnapshotID, map: MapSpec) -> dict[str, Any]:
@@ -122,25 +133,39 @@ def make_mcp(git: Git, store: Store, web: LocalWeb, browser: bool) -> FastMCP:
         Prepare its saved Git range first. A mismatched binding is an error. Old maps without
         a binding open as unverified, with a visible warning. Use create_review_map for drafts.
         """
-        return await present(snapshot_id, map)
+        return await present(await asyncio.to_thread(store.open, snapshot_id, map, live=True))
 
-    async def present(
-        snapshot_id: str, spec: MapSpec, expected_sha256: str | None = None
-    ) -> dict[str, Any]:
-        review = await asyncio.to_thread(
-            store.open, snapshot_id, spec, live=True, expected_sha256=expected_sha256
-        )
+    @mcp.tool()
+    def list_reviews() -> dict[str, Any]:
+        """List saved reviews of this checkout. Only open reviews can accept new messages."""
+        return {"reviews": store.history.list(git.root) if store.history else []}
+
+    @mcp.tool()
+    async def resume_review(review_id: SnapshotID) -> dict[str, Any]:
+        """Continue a saved review on its original sources, even after local edits.
+
+        Share the new URL. Delegate only if an independent_review job is returned.
+        For active reviews wait with after=0 to pick up unanswered comments.
+        Finished reviews are read-only.
+        """
+        review = await asyncio.to_thread(store.resume, review_id, live=True, repo=git.root)
+        return {**await present(review), "discussion": review.discussion.read()}
+
+    async def present(review: Review) -> dict[str, Any]:
         url = web.url(review.id)
         if browser:
             await asyncio.to_thread(launch_browser, url)
-        return {
+        response = {
             "review_id": review.id,
             "url": url,
-            "snapshot_id": snapshot_id,
+            "snapshot_id": review.snapshot.id,
+            "finished": review.result.done(),
             "status": review.binding_status,
             "version": review.spec.version,
             "binding": review.spec.binding.model_dump() if review.spec.binding else None,
-            "independent_review": {
+        }
+        if not review.result.done() and review.check.read()["status"] in review.check.startable:
+            response["independent_review"] = {
                 "dispatch": "Start a separate background reviewer now; give it this job.",
                 "task": REVIEW_TASK,
                 "map_url": url + "api/check-input",
@@ -148,8 +173,8 @@ def make_mcp(git: Git, store: Store, web: LocalWeb, browser: bool) -> FastMCP:
                 "source_url": url + "api/source",
                 "report_url": url + "api/check",
                 "worker_key": review.check.worker_key,
-            },
-        }
+            }
+        return response
 
     @mcp.tool()
     async def wait_review_feedback(
@@ -160,8 +185,8 @@ def make_mcp(git: Git, store: Store, web: LocalWeb, browser: bool) -> FastMCP:
         """Wait for browser feedback and return its exact point and source anchors.
 
         Pass after=0 for live discussion, then the last returned cursor. On status=messages,
-        answer each new reviewer message using reply_to_comment. Continue until done, feedback
-        or cancelled. A pending wait can be repeated. Omitting after waits for the final batch.
+        answer each new reviewer message using reply_to_comment. Continue until done, feedback,
+        paused or cancelled. A pending wait can be repeated. Omitting after waits for the final batch.
         """
         review = store.find(review_id)
         if review is None:
@@ -199,9 +224,15 @@ def main() -> None:
     show = commands.add_parser("show", help="preview a JSON map without an MCP client")
     capture = commands.add_parser("prepare", help="export frozen sources for authoring")
     check = commands.add_parser("validate", help="check a map without starting the browser")
+    listing = commands.add_parser("list", help="list saved reviews, most recently updated first")
+    listing.add_argument("--repo", type=Path, help="filter by checkout root")
+    resume = commands.add_parser("resume", help="continue on the original saved snapshot")
+    delete = commands.add_parser("delete", help="delete a review and its local source copies")
+    for cmd in (resume, delete):
+        cmd.add_argument("id", help="review ID returned by list")
     for cmd in (serve, show, capture, check):
         cmd.add_argument("--repo", type=Path, default=Path.cwd(), help="Git checkout or worktree")
-    for cmd in (serve, show):
+    for cmd in (serve, show, resume):
         cmd.add_argument("--no-browser", action="store_true", help="only return or print the URL")
     for cmd in (show, capture, check):
         cmd.add_argument("--base", help="base commit (default: saved range or HEAD)")
@@ -215,35 +246,51 @@ def main() -> None:
     check.add_argument("--output", type=Path, help="save a verified map to a new file")
     args = parser.parse_args()
     try:
-        git = Git(args.repo)
+        if args.command == "list":
+            items = History().list(args.repo.resolve() if args.repo else None)
+            print(json.dumps(items, ensure_ascii=False, indent=2))
+            return
+        if args.command == "delete":
+            History().delete(args.id)
+            print(json.dumps({"deleted": args.id}))
+            return
+        if args.command != "resume":
+            git = Git(args.repo)
         if args.command == "prepare":
             snapshot = Snapshot.capture(
                 git, args.base if args.base is not None else "HEAD", args.target
             )
             print(json.dumps(prepare(snapshot, args.output), ensure_ascii=False))
             return
-        store = Store()
-        if args.command != "serve":
+        if args.command in {"show", "validate"}:
             review = load_review(
                 git, args.map, args.base, args.target, getattr(args, "prepared", None)
             )
             if args.command == "validate":
                 print(json.dumps(validate(review, args.output), ensure_ascii=False))
                 return
+        store = Store(History(checkout=git.root if args.command != "resume" else None))
+        if args.command == "show":
             store.register(review)
+        elif args.command == "resume":
+            review = store.resume(args.id)
         web = LocalWeb(store)
         web.start()
         try:
             if args.command == "serve":
                 make_mcp(git, store, web, not args.no_browser).run(transport="stdio")
             else:
+                archived = review.result.done()
                 url = web.url(review.id)
                 print(url, flush=True)
                 if not args.no_browser:
                     launch_browser(url)
+                if archived:
+                    review.viewer_closed.wait()
                 print(json.dumps(review.result.result(), ensure_ascii=False, indent=2), flush=True)
         finally:
             web.close()
+            store.close()
     except KeyboardInterrupt:
         raise SystemExit(130) from None
     except (ReviewError, ValueError, OSError) as exc:
