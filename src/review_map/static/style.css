@@ -113,7 +113,17 @@ h1 { margin-top: 6px; font: 500 23px/1.12 var(--display); letter-spacing: -.025e
 .margin-text { text-overflow: ellipsis; white-space: nowrap; overflow: hidden; font-size: 14px; }
 .inventory { color: var(--muted); }
 .inventory p { margin-top: 8px; font-size: 12px; }
-#check-body h3 { margin: 12px 0 0; font-size: 14px; }
+#review-check > summary { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 3px; }
+#review-check > summary::after { grid-area: 1 / 2; }
+#check-status { grid-column: 1 / -1; }
+#check-body h3 { margin: 12px 0 0; padding-top: 9px; border-top: 1px solid var(--rule); font-size: 13px; }
+#check-body h3 span { display: block; font-size: 12px; }
+#check-status[data-priority="P1"], #check-body [data-priority="P1"] span { color: #a03023; font-weight: 700; }
+#check-body [data-priority="P2"] span, .check-gaps summary { color: var(--rust); }
+#check-body .check-finding { color: var(--ink); font-size: 14px; margin-top: 3px; }
+.check-gaps, .check-previous { margin-top: 8px; font-size: 13px; }
+.check-previous { padding: 8px; border-left: 2px solid var(--rule); }
+.check-gaps summary, .check-previous summary, .check-evidence summary { text-decoration: underline; text-underline-offset: 3px; }
 .check-evidence { margin-top: 4px; font-size: 12px; overflow-wrap: anywhere; }
 .check-evidence pre { overflow-x: auto; margin: 6px 0; color: var(--ink); }
 #snapshot-caption { font: 11px/1.5 var(--mono); }

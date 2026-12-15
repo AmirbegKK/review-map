@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from hmac import compare_digest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from threading import Thread
@@ -12,8 +11,8 @@ from urllib.parse import parse_qs, urlsplit
 from pydantic import ValidationError
 
 from .anchors import Anchor
-from .checks import CheckReport, excerpt
-from .review import Checkpoint, LineMessage, Store, Submission
+from .checks import REVIEW_TASK, CheckReport, excerpt
+from .review import Checkpoint, LineMessage, Review, Store, Submission
 from .snapshot import ReviewError
 
 ASSETS = {
@@ -47,6 +46,22 @@ class LocalWeb(ThreadingHTTPServer):
         if review is None:
             raise ReviewError("Unknown review.")
         return f"{self.origin}/r/{review.access}/"
+
+    def check_job(self, review: Review, *, retry: bool = False) -> dict | None:
+        key = review.check.dispatch(retry=retry)
+        if not key:
+            return None
+        # A worker gets no browser capability, even for an open review.
+        base = f"{self.origin}/w/{review.id}/"
+        return {
+            "dispatch": "Start a separate background reviewer now; give it this job.",
+            "task": REVIEW_TASK,
+            "map_url": base + "map",
+            "diff_url": base + "diff",
+            "source_url": base + "source",
+            "report_url": base + "report",
+            "worker_key": key,
+        }
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -85,6 +100,38 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         self.route()
 
+    def read_body(self, limit: int = 512 * 1024) -> bytes | None:
+        if self.headers.get_content_type() != "application/json":
+            self.json(415, {"error": "Expected JSON."})
+            return None
+        length = int(self.headers.get("Content-Length", "0"))
+        if not 1 <= length <= limit:
+            self.json(413, {"error": "Invalid submission size."})
+            return None
+        return self.rfile.read(length)
+
+    def worker(self, review: Review, endpoint: str, query: dict) -> None:
+        key = self.headers.get("X-Review-Key", "")
+        review.check.authorize(key, reading=self.command == "GET")
+        if self.command == "POST" and endpoint == "report":
+            if (body := self.read_body()) is None:
+                return
+            report = review.check.publish(CheckReport.model_validate_json(body), key)
+            self.json(200, {"status": report["status"], "attempt": report["attempt"]})
+        elif self.command == "GET" and endpoint == "map":
+            material = review.check_input()
+            self.json(200, {**material, "receipt": review.check.receipt(key)})
+        elif self.command == "GET" and endpoint == "diff":
+            path = query["path"][0]
+            patch = review.diff(path, full=query.get("full") == ["1"])
+            self.json(200, {**patch, "receipt": review.check.receipt(key, path)})
+        elif self.command == "GET" and endpoint == "source":
+            anchor = Anchor.model_validate({k: v[0] for k, v in query.items()})
+            lines = excerpt(review.snapshot, anchor, limit=200)
+            self.json(200, {"start": anchor.start_line, "lines": lines})
+        else:
+            self.json(404, {"error": "Unknown worker endpoint."})
+
     def route(self) -> None:
         if self.headers.get("Host") != self.server.host:
             self.json(403, {"error": "Invalid host."})
@@ -100,24 +147,23 @@ class Handler(BaseHTTPRequestHandler):
             # A paused session can only acknowledge a retry of the same submission.
             receipt = self.command == "POST" and endpoint == "api/submit"
             review = self.server.store.by_access(token, receipt=receipt)
+        elif prefix == "" and namespace == "w":
+            review = self.server.store.find(token)
         if review is None:
             self.json(404, {"error": "Review not found; open it again from OpenCode."})
             return
-        worker_request = (self.command, endpoint) in {("GET", "api/source"), ("POST", "api/check")}
         origin = self.headers.get("Origin")
-        if worker_request:
-            key = self.headers.get("X-Review-Key", "").encode()
-            if origin not in {None, self.server.origin} or not compare_digest(
-                key, review.check.worker_key.encode()
-            ):
-                self.json(403, {"error": "Independent reviewer access required."})
-                return
-        elif self.command == "POST" and origin != self.server.origin:
+        if namespace == "w" and origin is not None:
+            self.json(403, {"error": "Worker requests must come from outside the browser."})
+            return
+        if namespace == "r" and self.command == "POST" and origin != self.server.origin:
             self.json(403, {"error": "Invalid origin."})
             return
         try:
             query = parse_qs(url.query, max_num_fields=8)
-            if self.command == "GET":
+            if namespace == "w":
+                self.worker(review, endpoint, query)
+            elif self.command == "GET":
                 if endpoint in ASSETS:
                     filename, mime = ASSETS[endpoint]
                     self.write(
@@ -125,14 +171,14 @@ class Handler(BaseHTTPRequestHandler):
                     )
                 elif endpoint == "api/map":
                     self.json(200, review.as_dict())
-                elif endpoint == "api/check-input":
-                    self.json(200, review.reading_material())
-                elif endpoint == "api/source":
-                    anchor = Anchor.model_validate({k: v[0] for k, v in query.items()})
-                    lines = excerpt(review.snapshot, anchor, limit=200)
-                    self.json(200, {"start": anchor.start_line, "lines": lines})
                 elif endpoint == "api/check":
-                    self.json(200, review.check.read())
+                    report = review.check.read()
+                    if query.get("known") == [f"{report.get('attempt', 1)}:{report['status']}"]:
+                        self.json(
+                            200, {"unchanged": True, "requested": report.get("requested_files")}
+                        )
+                    else:
+                        self.json(200, report)
                 elif endpoint == "api/detail":
                     self.json(200, review.detail(query["point"][0], query["view"][0]))
                 elif endpoint == "api/diff":
@@ -146,20 +192,11 @@ class Handler(BaseHTTPRequestHandler):
                     )
                 else:
                     self.json(404, {"error": "Unknown endpoint."})
-            elif endpoint in {"api/submit", "api/messages", "api/check", "api/reader", "api/close"}:
-                if self.headers.get_content_type() != "application/json":
-                    self.json(415, {"error": "Expected JSON."})
-                    return
-                length = int(self.headers.get("Content-Length", "0"))
+            elif endpoint in {"api/submit", "api/messages", "api/reader", "api/close"}:
                 limit = 2 * 1024 * 1024 if endpoint == "api/reader" else 512 * 1024
-                if not 1 <= length <= limit:
-                    self.json(413, {"error": "Invalid submission size."})
+                if (body := self.read_body(limit)) is None:
                     return
-                body = self.rfile.read(length)
-                if endpoint == "api/check":
-                    report = CheckReport.model_validate_json(body)
-                    self.json(200, review.check.publish(report, review.snapshot, review.points))
-                elif endpoint == "api/messages":
+                if endpoint == "api/messages":
                     self.json(
                         200, {"message": review.post_message(LineMessage.model_validate_json(body))}
                     )
@@ -171,11 +208,20 @@ class Handler(BaseHTTPRequestHandler):
                     self.json(200, {"closed": True})
                     review.viewer_closed.set()
                 else:
-                    self.json(200, review.submit(Submission.model_validate_json(body)))
+                    result = review.submit(Submission.model_validate_json(body))
+                    self.json(200, {**result, "check": review.check.read()})
             else:
                 self.json(404, {"error": "Unknown endpoint."})
         except (BrokenPipeError, ConnectionResetError):
             return  # A browser left while waiting for a discussion update.
-        except (ValidationError, KeyError, ValueError) as exc:
+        except PermissionError:
+            self.json(403, {"error": "Independent reviewer access required."})
+        except ValidationError as exc:
+            if namespace == "w":
+                field = ".".join(map(str, exc.errors()[0]["loc"]))
+                self.json(400, {"error": f"Invalid check request: {field or 'body'}."})
+            else:
+                self.json(400, {"error": "Invalid review request."})
+        except (KeyError, ValueError) as exc:
             message = str(exc) if isinstance(exc, ReviewError) else "Invalid review request."
             self.json(400, {"error": message})

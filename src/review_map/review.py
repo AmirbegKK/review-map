@@ -15,6 +15,7 @@ from pydantic import Field, StringConstraints, model_validator
 
 from .anchors import Anchor, Input
 from .checks import ReviewCheck
+from .coverage import evidence
 from .discussion import MAX_COMMENTS, Discussion
 from .integrity import MapBinding, point_digest
 from .snapshot import MAX_CAPTURE_BYTES, ReviewError, Snapshot
@@ -210,7 +211,6 @@ class Review:
 
     def __post_init__(self, expected_sha256: str | None) -> None:
         self.discussion = Discussion(self._save)
-        self.check = ReviewCheck(self._save)
         if expected_sha256 is not None and expected_sha256 != self.snapshot.ref.sha256:
             raise ReviewError("Снимок изменился после подготовки. Составьте карту заново.")
         saved = self.spec.binding
@@ -220,6 +220,7 @@ class Review:
             if saved and saved.snapshot != self.snapshot.ref:
                 raise saved.snapshot.stale(str(exc)) from exc
             raise
+        self.check = ReviewCheck(self.snapshot, self.points.keys(), self._save, self.result.done)
         if saved is not None or expected_sha256 is not None:
             current = MapBinding(
                 snapshot=self.snapshot.ref,
@@ -316,7 +317,7 @@ class Review:
         if context:
             self.snapshot = replace(self.snapshot, context=context)
 
-    def reading_material(self) -> dict:
+    def _overview(self) -> dict:
         # For changed files with some mapped lines we don't claim that the entire file was reviewed.
         anchored = {point.point.focus.path for point in self.points.values()}
         return {
@@ -326,7 +327,6 @@ class Review:
             "title": self.spec.title,
             "summary": self.spec.summary.model_dump() if self.spec.summary else None,
             "route": self.spec.route,
-            "points": {pid: point.as_dict() for pid, point in self.points.items()},
             "snapshot": {
                 **self.snapshot.summary(),
                 "changes": [
@@ -334,6 +334,21 @@ class Review:
                     for path, change in self.snapshot.changes.items()
                 ],
             },
+        }
+
+    def check_input(self) -> dict:
+        anchors = []
+        points = {}
+        for point in self.spec.points:
+            points[point.id] = point.model_dump(mode="json", exclude={"id"}, exclude_none=True)
+            anchors.append(point.focus)
+            anchors.extend(note.declaration for note in point.symbol_notes if note.declaration)
+        return {**self._overview(), "points": points, "evidence": evidence(self.snapshot, anchors)}
+
+    def reading_material(self) -> dict:
+        return {
+            **self._overview(),
+            "points": {pid: point.as_dict() for pid, point in self.points.items()},
         }
 
     def as_dict(self) -> dict:
@@ -478,7 +493,8 @@ class Review:
             "snapshot_id": self.snapshot.id,
             "comments": enriched,
         }
-        result = self.discussion.finish(result, submission.revision)
+        with self.check.finishing() as report:
+            result = self.discussion.finish({**result, "check": report}, submission.revision)
         if submission.outcome == "paused":
             self.release()
         return result

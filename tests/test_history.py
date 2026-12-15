@@ -3,15 +3,13 @@ import json
 import os
 import subprocess
 import sys
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.error import HTTPError
 from uuid import uuid4
 
 import pytest
-from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
-from test_mcp import open_http, tool
+from test_mcp import collect, open_http, server, tool, worker
 
 from review_map import ReviewError
 from review_map.checks import CheckReport
@@ -35,20 +33,22 @@ def test_snapshot_survives_checkout_removal_and_other_reviews(repo, trial_spec, 
     store, original = saved_review(repo, trial_spec)
     root = Git(repo).root
     before = original.reading_material()
+    key = original.check.dispatch()
+    original.check.publish(CheckReport(status="running"), key)
     report = original.check.publish(
         CheckReport(
             status="partial",
             note="Бинарный файл",
             findings=[
                 {
+                    "priority": "P3",
                     "area": "map",
                     "text": "Значение тарифа",
                     "anchor": {"path": "access.py", "start_line": 4, "end_line": 4},
                 }
             ],
         ),
-        original.snapshot,
-        original.points,
+        key,
     )
     store.close()
     history = History()
@@ -63,7 +63,8 @@ def test_snapshot_survives_checkout_removal_and_other_reviews(repo, trial_spec, 
     resumed = history.resume(original.id)
     assert resumed.reading_material() == before
     assert resumed.check.read() == report
-    assert resumed.check.worker_key != original.check.worker_key
+    with pytest.raises(PermissionError):
+        resumed.check.authorize(key)
     assert resumed.access != original.access
     assert resumed.detail("helper", "file")["lines"][0] == "def number(response):"
     assert "trial" in resumed.points["retry"].symbol_notes[0]["excerpt"][-1]
@@ -109,7 +110,7 @@ def test_acknowledgement_and_edited_draft_survive_restart(repo, spec):
         review.checkpoint(Checkpoint(revision=3, drafts=[]))
     with pytest.raises(ReviewError, match="другой вкладке"):
         review.submit(Submission(outcome="cancelled", revision=2))
-    review.check.publish(CheckReport(status="running"), review.snapshot, review.points)
+    review.check.publish(CheckReport(status="running"), review.check.dispatch())
     store.close()
 
     resumed = History().resume(review.id)
@@ -157,6 +158,8 @@ def test_maps_from_one_capture_keep_their_own_context(repo, trial_spec):
 
 def test_failed_write_does_not_acknowledge_or_finish(repo, spec):
     store, review = saved_review(repo, spec)
+    key = review.check.dispatch()
+    review.check.publish(CheckReport(status="failed", note="Нет соединения"), key)
     with store.history.connect() as db:
         db.execute("""CREATE TRIGGER broken BEFORE UPDATE ON reviews
                       BEGIN SELECT RAISE(FAIL, 'disk error'); END""")
@@ -171,6 +174,9 @@ def test_failed_write_does_not_acknowledge_or_finish(repo, spec):
         )
     with pytest.raises(ReviewError, match="disk error"):
         review.submit(Submission(outcome="done"))
+    with pytest.raises(ReviewError, match="disk error"):
+        review.check.dispatch(retry=True)
+    assert review.check.read()["status"] == "failed"
     assert not review.result.done() and review.discussion.read()["cursor"] == 0
     store.close()
 
@@ -189,36 +195,22 @@ def test_mcp_resumes_only_this_checkout_and_skips_answered_questions(repo, spec)
         for text in ("Первый", "Второй")
     ]
     review.discussion.reply(questions[0]["id"], "Уже ответили")
-    review.check.publish(CheckReport(status="running"), review.snapshot, review.points)
+    key = review.check.dispatch()
+    review.check.publish(CheckReport(status="running"), key)
     store.close()
     (repo / "logic.py").unlink()
 
-    @asynccontextmanager
-    async def server():
-        params = StdioServerParameters(
-            command=sys.executable,
-            args=["-m", "review_map", "serve", "--repo", str(repo), "--no-browser"],
-            env={"REVIEW_MAP_HOME": os.environ["REVIEW_MAP_HOME"]},
-        )
-        async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
-            await session.initialize()
-            yield session
-
     async def exercise():
         rid = {"review_id": review.id}
-        async with server() as session:
+        async with server(repo) as session:
             listed = await tool(session, "list_reviews", {})
             assert [r["id"] for r in listed["reviews"]] == [review.id]
             opened = await tool(session, "resume_review", rid)
             assert not opened["finished"]
             job = opened["independent_review"]
-            assert job["worker_key"] != review.check.worker_key
-            for status in ("running", "complete"):
-                open_http(
-                    job["report_url"],
-                    data=json.dumps({"status": status}).encode(),
-                    headers={"Content-Type": "application/json", "X-Review-Key": job["worker_key"]},
-                )
+            assert job["worker_key"] != key
+            worker(job, "report", {"status": "running"})
+            worker(job, "report", {"status": "complete", **collect(job)})
             assert review.id not in opened["url"]
             material = open_http(opened["url"] + "api/map")
             assert "403" in material["points"]["retry"]["excerpt"][0]
@@ -238,7 +230,8 @@ def test_mcp_resumes_only_this_checkout_and_skips_answered_questions(repo, spec)
                     "Origin": opened["url"].split("/r/")[0],
                 },
             )
-            assert (await tool(session, "wait_review_feedback", rid))["status"] == "paused"
+            paused = await tool(session, "wait_review_feedback", rid)
+            assert paused["status"] == "paused" and paused["check"]["status"] == "complete"
             with pytest.raises(HTTPError) as expired:
                 open_http(opened["url"] + "api/map")
             assert expired.value.code == 404
@@ -246,9 +239,10 @@ def test_mcp_resumes_only_this_checkout_and_skips_answered_questions(repo, spec)
             assert resumed["url"] != opened["url"] and not resumed["finished"]
             assert "independent_review" not in resumed
             assert (await tool(session, "resume_review", rid))["url"] == resumed["url"]
-        async with server() as session:
+        async with server(repo) as session:
             again = await tool(session, "resume_review", rid)
             assert again["url"] != opened["url"]
+            assert again["check"] == paused["check"]
             assert again["discussion"]["messages"][-1]["text"] == "Принято"
 
     asyncio.run(exercise())

@@ -11,6 +11,7 @@ let map;
 let current;
 let notes;
 let journal;
+let finishCheck;
 let archived = false;
 let nextEntry = 1;
 let busy = false;
@@ -65,6 +66,9 @@ function feedbackState() {
   $("send-drafts").disabled = disabled;
   $("send-drafts").textContent = `Отправить черновики · ${count}`;
   $("submit").textContent = archived ? "Закрыть просмотр" : map.finished ? "Ревью закрыто" : "Завершить ревью";
+  if (!map.finished && ["running", "stalled"].includes(map.check?.status)) {
+    $("submit").textContent = map.check.previous ? "Завершить без нового отчёта" : "Завершить без отчёта";
+  }
   $("submit").disabled = archived ? busy : disabled || count > 0;
   $("submit").title = count ? "Сначала отправь или удали черновики" : "";
   $("cancel").disabled = disabled;
@@ -839,8 +843,7 @@ async function submitOutcome(outcome) {
   const body = JSON.stringify({outcome, comments: [], revision: journal?.revision});
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      await request("submit", {method: "POST", headers: {"Content-Type": "application/json"}, body});
-      return true;
+      return await request("submit", {method: "POST", headers: {"Content-Type": "application/json"}, body});
     } catch (error) {
       // The viewer may already have exited after accepting the outcome. Retry the
       // same receipt once, then keep the saved page read-only if still uncertain.
@@ -874,10 +877,13 @@ async function submit(outcome) {
     }
     const confirmed = await submitOutcome(outcome);
     map.finished = true;
+    finishCheck?.(confirmed?.check);
     if (notes) { notes.finished = true; notes.drafts.clear(); notes.refresh(); }
     notice(!confirmed ? `Результат не подтверждён. Обновите страницу или проверьте ревью по ID ${map.id}.`
       : outcome === "paused" ? `Ревью сохранено. Попросите агента: «Продолжи ревью ${map.id}».`
-      : outcome === "cancelled" ? "Ревью отменено." : "Ревью завершено.");
+      : outcome === "cancelled" ? "Ревью отменено."
+      : confirmed.check?.status === "interrupted" ? "Ревью завершено. Независимая проверка была прервана."
+      : "Ревью завершено.");
   } catch (error) {
     notice(error.message);
   } finally {
@@ -949,7 +955,7 @@ async function init() {
       window.addEventListener("pagehide", () => journal.change());
     }
     document.body.inert = diffDialog.inert = false;
-    watchReviewCheck(map.check, map.discussion?.live);
+    finishCheck = watchReviewCheck(map.check, map.discussion?.live);
     if (notes) notes.watch();
     else notice("Карта открыта старым сервером. Открой новое ревью, чтобы комментировать строки.");
   } catch (error) {

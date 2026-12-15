@@ -1,14 +1,16 @@
 import asyncio
 import json
 import os
+from dataclasses import replace
 from urllib.error import HTTPError
-from urllib.parse import urlencode
 
 import pytest
-from test_mcp import open_http, run_review
+from test_mcp import collect, open_http, run_review, server, tool, worker
 
 from review_map.checks import CheckReport
-from review_map.snapshot import ReviewError
+from review_map.review import Review, Submission
+from review_map.snapshot import Git, ReviewError, Snapshot
+from review_map.storage import History
 
 
 def test_independent_worker_checks_frozen_sources_while_the_reader_writes(repo, spec):
@@ -17,26 +19,15 @@ def test_independent_worker_checks_frozen_sources_while_the_reader_writes(repo, 
     def interact(opened):
         job = opened["independent_review"]
         report_url = job["report_url"]
-        headers = {"Content-Type": "application/json", "X-Review-Key": job["worker_key"]}
-        material = open_http(job["map_url"])
+        assert opened["url"] not in json.dumps(job)
         assert job["worker_key"] not in json.dumps(open_http(opened["url"] + "api/map"))
-        assert "discussion" not in material
-        assert material["snapshot"]["snapshot_id"] == opened["snapshot_id"]
-        assert any(not item["has_points"] for item in material["snapshot"]["changes"])
-        assert "-LEGACY = True" in open_http(job["diff_url"] + "?path=obsolete.py")["diff"]
-        source = (
-            job["source_url"]
-            + "?"
-            + urlencode({"path": "logic.py", "side": "new", "start_line": 2, "end_line": 2})
-        )
         (repo / "logic.py").write_text("different after opening\n")
-        assert "403" in open_http(source, headers=headers)["lines"][0]
+        for endpoint in ("map_url", "diff_url", "source_url"):
+            with pytest.raises(HTTPError) as denied:
+                open_http(job[endpoint])
+            assert denied.value.code == 403
         with pytest.raises(HTTPError) as denied:
-            open_http(source)
-        assert denied.value.code == 403
-        running = b'{"status":"running"}'
-        with pytest.raises(HTTPError) as denied:
-            open_http(report_url, data=running, headers={"Content-Type": "application/json"})
+            open_http(report_url, data=b'{"status":"running"}')
         assert denied.value.code == 403
 
         with playwright.sync_playwright() as engine:
@@ -49,42 +40,70 @@ def test_independent_worker_checks_frozen_sources_while_the_reader_writes(repo, 
             page.locator("#source").get_by_role("button", name="Обсудить строку 2, Стало").click()
             editor = page.get_by_role("textbox")
             editor.fill("Мой вопрос остаётся открытым")
-            open_http(report_url, data=running, headers=headers)
+            worker(job, "report", {"status": "running"})
+            material = worker(job, "map")
+            assert "discussion" not in material and "check" not in material
+            assert material["snapshot"]["snapshot_id"] == opened["snapshot_id"]
+            assert any(not item["has_points"] for item in material["snapshot"]["changes"])
+            assert "-LEGACY = True" in worker(job, "diff", path="obsolete.py")["diff"]
+            source = worker(job, "source", path="logic.py", side="new", start_line=2, end_line=2)
+            assert "403" in source["lines"][0]
             playwright.expect(status).to_contain_text("В работе")
             finding = {
+                "priority": "P3",
                 "area": "map",
                 "point_id": "test",
                 "text": "Этот тест содержит проверку только для 403.",
                 "anchor": {"path": "test_retry.py", "start_line": 132, "end_line": 132},
             }
-            report = json.dumps({"status": "complete", "findings": [finding]}).encode()
-            result = open_http(report_url, data=report, headers=headers)
-            assert result["findings"][0]["excerpt"] == ["    assert not should_retry(403)"]
-            assert result == open_http(report_url, data=report, headers=headers)
-            playwright.expect(status).to_contain_text("Завершена · 1")
+            deletion = {
+                "priority": "P1",
+                "area": "correctness",
+                "text": "Удалено правило, которое ещё используют клиенты.",
+                "anchor": {"path": "obsolete.py", "side": "old", "start_line": 1, "end_line": 1},
+            }
+            report = {"status": "complete", "findings": [finding, deletion], **collect(job)}
+            result = worker(job, "report", report)
+            assert result == worker(job, "report", report) == {"status": "complete", "attempt": 1}
+            playwright.expect(status).to_contain_text("Завершена · 2")
+            playwright.expect(status).to_contain_text("P1")
             playwright.expect(editor).to_be_focused()
             playwright.expect(editor).to_have_value("Мой вопрос остаётся открытым")
             assert page.url.endswith("#retry")
             status.click()
+            playwright.expect(panel).to_contain_text("3 из 3")
             playwright.expect(panel).to_contain_text("Достоверность карты")
-            panel.locator(".check-evidence summary").click()
-            playwright.expect(panel.locator("pre")).to_contain_text("132      assert not")
+            playwright.expect(panel.locator("h3").first).to_contain_text("P1")
+            panel.locator(".check-evidence summary").last.click()
+            playwright.expect(panel.locator("pre").last).to_contain_text("132      assert not")
             page.locator("#source").get_by_role("button", name="Отменить", exact=True).click()
             page.get_by_role("button", name="Завершить ревью").click()
             playwright.expect(page.locator("#notice")).to_contain_text("Ревью завершено")
             browser.close()
 
-    assert asyncio.run(run_review(repo, spec, interact))["status"] == "done"
+    result = asyncio.run(run_review(repo, spec, interact))
+    assert result["status"] == "done" and result["comments"] == []
+    report = result["check"]
+    assert report["status"] == "complete" and report["coverage"]["files"] == 3
+    assert [f["priority"] for f in report["findings"]] == ["P1", "P3"]
+    assert report["findings"][0]["anchor"]["side"] == "old"
+    assert "excerpt" not in json.dumps(report) and "receipt" not in json.dumps(report)
+    restored = History().resume(result["review_id"])
+    assert restored.result.result() == result
+    assert restored.check.read()["findings"][0]["excerpt"] == ["LEGACY = True"]
+    restored.release()
 
 
 def test_invalid_or_incomplete_reports_do_not_replace_results(live_review):
     review, _ = live_review
+    key = review.check.dispatch()
 
     def publish(**data):
-        return review.check.publish(CheckReport(**data), review.snapshot, review.points)
+        return review.check.publish(CheckReport(**data), key)
 
     publish(status="running")
     finding = {
+        "priority": "P2",
         "area": "architecture",
         "text": "Дублирование",
         "anchor": {"path": "obsolete.py", "side": "old", "start_line": 1, "end_line": 2},
@@ -102,3 +121,197 @@ def test_invalid_or_incomplete_reports_do_not_replace_results(live_review):
     with pytest.raises(ReviewError, match="final report"):
         publish(status="running")
     assert review.check.read() == partial
+
+
+def test_coverage_requires_this_workers_map_patches_and_checked_points(live_review):
+    review, url = live_review
+    key = review.check.dispatch()
+    review.check.publish(CheckReport(status="running"), key)
+    for path in review.snapshot.changes:
+        assert "receipt" not in open_http(url + "api/diff?path=" + path)
+    assert review.check.read()["requested_files"] == 0
+
+    def complete(receipts, points):
+        return review.check.publish(
+            CheckReport(status="complete", receipts=receipts, checked_points=points), key
+        )
+
+    with pytest.raises(ReviewError, match="Missing coverage"):
+        complete([], [])
+    receipt = review.check.receipt(key)
+    points = list(review.points)
+    paths = [review.check.receipt(key, path) for path in review.snapshot.changes]
+    with pytest.raises(ReviewError, match="map receipt"):
+        complete(paths, points)
+    with pytest.raises(ReviewError, match="patches=1"):
+        complete([receipt, *paths[1:]], points)
+    with pytest.raises(ReviewError, match="points=1"):
+        complete([receipt, *paths], points[1:])
+    with pytest.raises(ReviewError, match="unique point"):
+        complete([receipt, *paths], [*points, points[0]])
+    with pytest.raises(ReviewError, match="unique receipts"):
+        complete([receipt, *paths, paths[-1]], points)
+    assert complete([receipt, *paths], points)["coverage"]["points"] == len(points)
+
+
+def test_partial_report_names_gaps_and_deduplicates_declarations(repo, trial_spec):
+    (repo / "binary").write_bytes(b"a\0b")
+    trial_spec.points[1].symbol_notes = trial_spec.points[0].symbol_notes
+    snapshot = replace(Snapshot.capture(Git(repo), "HEAD"), omitted_paths=1)
+    review = Review(snapshot, trial_spec)
+    material = review.check_input()
+    assert "comparison" not in material["points"]["retry"]
+    (span,) = [s for s in material["evidence"] if s["path"] == "access.py"]
+    assert span["start"] == 3 and "TRIAL" in span["lines"][1]
+    assert json.dumps(material).count("class AccessTemplateCode") == 1
+    key = review.check.dispatch()
+    review.check.publish(CheckReport(status="running"), key)
+    receipts = [review.check.receipt(key)]
+    with pytest.raises(ReviewError, match="partial"):
+        review.check.publish(
+            CheckReport(
+                status="complete",
+                receipts=receipts + [review.check.receipt(key, p) for p in snapshot.changes],
+                checked_points=list(review.points),
+            ),
+            key,
+        )
+    partial = review.check.publish(
+        CheckReport(
+            status="partial",
+            note="Успел проверить только правило повтора.",
+            receipts=[*receipts, review.check.receipt(key, "logic.py")],
+            checked_points=["retry"],
+        ),
+        key,
+    )
+    assert partial["coverage"] == {
+        "map_received": True,
+        "files": 1,
+        "total_files": 4,
+        "missing_files": ["obsolete.py", "test_retry.py"],
+        "unreadable_files": ["binary"],
+        "omitted_paths": 1,
+        "points": 1,
+        "total_points": 3,
+        "unchecked_points": ["helper", "test"],
+    }
+
+
+def test_mcp_retry_is_isolated_and_preserves_a_report_on_failure(repo, spec):
+    async def exercise():
+        async with server(repo) as session:
+            snapshot = await tool(session, "prepare_review", {})
+            opened = await tool(
+                session,
+                "open_review_map",
+                {"snapshot_id": snapshot["snapshot_id"], "map": spec.model_dump(mode="json")},
+            )
+            rid = {"review_id": opened["review_id"]}
+            old = opened["independent_review"]
+            assert "independent_review" not in await tool(session, "resume_review", rid)
+            worker(old, "report", {"status": "running"})
+            assert (await session.call_tool("retry_review_check", rid)).isError
+            complete = {"status": "complete", **collect(old)}
+            worker(old, "report", complete)
+            final = await tool(session, "get_review_check", rid)
+            assert final["check"]["status"] == "complete"
+            retried = await tool(session, "retry_review_check", rid)
+            assert retried["snapshot_id"] == snapshot["snapshot_id"]
+            new = retried["independent_review"]
+            assert new["worker_key"] != old["worker_key"]
+            worker(new, "report", {"status": "running"})
+            for job, status in [(old, 403), (new, 400)]:
+                with pytest.raises(HTTPError) as denied:
+                    worker(job, "report", complete)
+                assert denied.value.code == status
+            worker(new, "report", {"status": "failed", "note": "Прервано"})
+            failed = (await tool(session, "get_review_check", rid))["check"]
+            assert failed["attempt"] == 2 and failed["previous"] == final["check"]
+            assert new["worker_key"] not in json.dumps(failed)
+            url = opened["url"]
+            open_http(
+                url + "api/submit",
+                headers={"Content-Type": "application/json", "Origin": url.split("/r/")[0]},
+                data=b'{"outcome":"done"}',
+            )
+            assert (await session.call_tool("retry_review_check", rid)).isError
+            assert (await tool(session, "wait_review_feedback", rid))["check"] == failed
+        restored = History().resume(rid["review_id"])
+        assert restored.check.read(author=True) == failed
+        restored.release()
+
+    asyncio.run(exercise())
+
+
+def test_stalled_worker_and_late_report_cannot_change_the_archive(live_review, monkeypatch):
+    review, _ = live_review
+    clock = 0
+    monkeypatch.setattr("review_map.checks.monotonic", lambda: clock)
+    key = review.check.dispatch()
+    review.check.publish(CheckReport(status="running"), key)
+    clock = 1801
+    assert review.check.read()["status"] == "stalled"
+    fresh = review.check.dispatch(retry=True)
+    with pytest.raises(PermissionError):
+        review.check.publish(CheckReport(status="failed", note="Старый агент"), key)
+    review.check.publish(CheckReport(status="running"), fresh)
+    with pytest.raises(ReviewError, match="другой вкладке"):
+        review.submit(Submission(outcome="done", revision=42))
+    assert review.check.read()["status"] == "running"
+    result = review.submit(Submission(outcome="done"))
+    assert result["check"]["status"] == "interrupted"
+    with pytest.raises(PermissionError):
+        review.check.publish(CheckReport(status="failed", note="Опоздал"), fresh)
+    assert result == review.submit(Submission(outcome="done"))
+
+
+def test_retry_with_same_status_refreshes_gaps_and_keeps_old_evidence(live_review, browser_page):
+    expect = pytest.importorskip("playwright.sync_api").expect
+    review, url = live_review
+    # A report written before worker receipts and structured priorities.
+    review.check.restore(
+        {
+            "status": "partial",
+            "note": "Старая проверка",
+            "findings": [
+                {
+                    "area": "architecture",
+                    "text": "Удалено правило",
+                    "anchor": {
+                        "path": "obsolete.py",
+                        "side": "old",
+                        "start_line": 1,
+                        "end_line": 1,
+                    },
+                    "excerpt": ["LEGACY = True"],
+                }
+            ],
+        }
+    )
+    page = browser_page
+    page.goto(url)
+    panel = page.locator("#review-check")
+    panel.locator(":scope > summary").click()
+    expect(panel).to_contain_text("охват не фиксировался")
+    key = review.check.dispatch(retry=True)
+    review.check.publish(CheckReport(status="running"), key)
+    review.check.publish(
+        CheckReport(
+            status="partial",
+            note="Новая проверка",
+            receipts=[review.check.receipt(key), review.check.receipt(key, "logic.py")],
+            checked_points=["retry"],
+        ),
+        key,
+    )
+    expect(panel).to_contain_text("Попытка 2")
+    expect(panel).to_contain_text("Новая проверка")
+    panel.get_by_text("Что осталось за рамками").click()
+    expect(panel.locator(".check-gaps")).to_contain_text("test_retry.py")
+    expect(panel.locator(".check-gaps")).not_to_contain_text("logic.py")
+    panel.get_by_text("Предыдущий отчёт", exact=False).click()
+    panel.locator(".check-evidence summary").click()
+    expect(panel.locator("pre")).to_contain_text("LEGACY")
+    panel.get_by_role("button", name="К патчу").click()
+    expect(page.locator("#dialog-title")).to_have_text("obsolete.py")

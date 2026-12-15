@@ -14,7 +14,6 @@ from mcp.server.fastmcp import FastMCP
 from pydantic import Field
 
 from .authoring import load_review, prepare, validate
-from .checks import REVIEW_TASK
 from .integrity import Digest
 from .review import AuthoredMap, MapSpec, Review, SnapshotID, Store
 from .snapshot import Git, ReviewError, Snapshot
@@ -44,7 +43,9 @@ def make_mcp(git: Git, store: Store, web: LocalWeb, browser: bool) -> FastMCP:
             "Wait for inline messages using wait_review_feedback(after=0). "
             "Answer each message with reply_to_comment in the SAME browser thread, and wait again "
             "with the returned cursor until the reviewer finishes or pauses. "
-            "A pending wait is not completion."
+            "A pending wait is not completion. Report independent findings from check separately "
+            "from the reader's requests, highest priority first. State gaps in coverage. "
+            "Only retry a check when asked, on the same saved snapshot."
         ),
     )
 
@@ -163,18 +164,44 @@ def make_mcp(git: Git, store: Store, web: LocalWeb, browser: bool) -> FastMCP:
             "status": review.binding_status,
             "version": review.spec.version,
             "binding": review.spec.binding.model_dump() if review.spec.binding else None,
+            "check": review.check.read(author=True),
         }
-        if not review.result.done() and review.check.read()["status"] in review.check.startable:
-            response["independent_review"] = {
-                "dispatch": "Start a separate background reviewer now; give it this job.",
-                "task": REVIEW_TASK,
-                "map_url": url + "api/check-input",
-                "diff_url": url + "api/diff",
-                "source_url": url + "api/source",
-                "report_url": url + "api/check",
-                "worker_key": review.check.worker_key,
-            }
+        if job := web.check_job(review):
+            response["independent_review"] = job
         return response
+
+    def find_review(review_id: str) -> Review:
+        review = store.find(review_id)
+        if review is None:
+            raise ReviewError("Unknown review. Open or resume it first in this worktree.")
+        return review
+
+    @mcp.tool()
+    def get_review_check(review_id: SnapshotID) -> dict[str, Any]:
+        """Read the independent report and coverage without consuming messages or finishing.
+
+        Use read_review_source with the returned snapshot_id and finding anchors for code.
+        """
+        review = find_review(review_id)
+        return {
+            "review_id": review.id,
+            "snapshot_id": review.snapshot.id,
+            "check": review.check.read(author=True),
+        }
+
+    @mcp.tool()
+    def retry_review_check(review_id: SnapshotID) -> dict[str, Any]:
+        """On request, retry an independent check of the SAME snapshot of an open review.
+
+        Delegate the returned independent_review privately to a new background reviewer.
+        For revised code, prepare a new comparison instead.
+        """
+        review = find_review(review_id)
+        return {
+            "review_id": review.id,
+            "snapshot_id": review.snapshot.id,
+            "independent_review": web.check_job(review, retry=True),
+        }
 
     @mcp.tool()
     async def wait_review_feedback(
@@ -187,11 +214,9 @@ def make_mcp(git: Git, store: Store, web: LocalWeb, browser: bool) -> FastMCP:
         Pass after=0 for live discussion, then the last returned cursor. On status=messages,
         answer each new reviewer message using reply_to_comment. Continue until done, feedback,
         paused or cancelled. A pending wait can be repeated. Omitting after waits for the final batch.
+        The final check is independent evidence, not user feedback or permission to edit.
         """
-        review = store.find(review_id)
-        if review is None:
-            raise ReviewError("Unknown review. Open a map first in this worktree.")
-        return await review.wait(timeout_seconds, after)
+        return await find_review(review_id).wait(timeout_seconds, after)
 
     @mcp.tool()
     def reply_to_comment(
