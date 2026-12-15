@@ -33,10 +33,11 @@ async def run_review(repo, spec, interactions, author=None):
         prepared = await tool(session, "prepare_review", {})
         opened = await tool(
             session,
-            "open_review_map",
+            "create_review_map",
             {
                 "snapshot_id": prepared["snapshot_id"],
-                "map": spec.model_dump(mode="json"),
+                "draft": spec.model_dump(mode="json", exclude={"version", "binding"}),
+                "expected_sha256": prepared["sha256"],
             },
         )
         waiting = asyncio.create_task(
@@ -157,6 +158,10 @@ def test_browser_focus_navigation_and_back(repo, spec):
             outcome = page.get_by_text(spec.summary.outcome, exact=True)
             playwright.expect(problem).to_be_in_viewport()
             playwright.expect(outcome).to_be_in_viewport()
+            playwright.expect(page.locator("#unverified-map")).to_be_hidden()
+            playwright.expect(page.locator("#snapshot-caption")).to_contain_text(
+                "Привязки сверены со снимком"
+            )
             playwright.expect(page.locator("#source")).to_be_in_viewport()
             old = page.locator("#source .version.old")
             new = page.locator("#source .version.new")

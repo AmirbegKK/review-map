@@ -50,8 +50,8 @@ def prepare(snapshot: Snapshot, directory: Path) -> dict:
 def _verify_export(snapshot: Snapshot, directory: Path, index: SourceIndex) -> None:
     # Derive filenames from the snapshot, never from an edited index.
     current, files = _material(snapshot)
-    if index != current:
-        raise ReviewError("Снимок изменился после подготовки. Составьте карту заново.")
+    if index.changes != current.changes or index.omitted_paths != current.omitted_paths:
+        raise ReviewError("Изменился индекс копий для чтения. Подготовьте снимок заново.")
     for name, content in files.items():
         path = directory / name
         if path.is_symlink() or not path.is_file() or path.read_bytes() != content:
@@ -78,8 +78,9 @@ def load_review(
         target = None if ref.target == "worktree" else ref.target
     snapshot = Snapshot.capture(git, base if base is not None else "HEAD", target)
     if prepared is not None and index is not None:
+        review = Review(snapshot, spec, expected_sha256=index.snapshot.sha256)
         _verify_export(snapshot, prepared, index)
-        return Review(snapshot, spec, expected_sha256=index.snapshot.sha256)
+        return review
     return Review(snapshot, spec)
 
 
@@ -94,7 +95,7 @@ def validate(review: Review, output: Path | None) -> dict:
         with output.open("x", encoding="utf-8") as file:
             file.write(spec.model_dump_json(indent=2, exclude_none=True) + "\n")
     return {
-        "status": "verified" if spec.binding else "unverified",
+        "status": review.binding_status,
         "version": spec.version,
         "points": len(spec.points),
         "snapshot": review.snapshot.ref.model_dump(),

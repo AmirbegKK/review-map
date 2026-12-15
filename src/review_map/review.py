@@ -56,23 +56,26 @@ class ReviewSummary(Input):
     outcome: BriefText = Field(description="What concrete change addresses that problem now?")
 
 
-class MapSpec(Input):
-    version: int = Field(default=1, strict=True, ge=1, le=2)
-    binding: MapBinding | None = None
+class MapContent(Input):
     title: Label
-    summary: ReviewSummary | None = None  # Saved maps from the first prototype can still be opened.
     points: list[Point] = Field(min_length=1, max_length=40)
     route: list[PointID] = Field(min_length=1, max_length=15)
+
+
+class AuthoredMap(MapContent):
+    summary: ReviewSummary = Field(description="The whole change in two short, factual notes.")
+
+
+class MapSpec(MapContent):
+    version: int = Field(default=1, strict=True, ge=1, le=2)
+    binding: MapBinding | None = None
+    summary: ReviewSummary | None = None  # Saved maps from the first prototype can still be opened.
 
     @model_validator(mode="after")
     def check_version(self) -> Self:
         if (self.version == 2) != (self.binding is not None):
             raise ValueError("Only version 2 maps have a binding, and it is required.")
         return self
-
-
-class AuthoredMap(MapSpec):
-    summary: ReviewSummary = Field(description="The whole change in two short, factual notes.")
 
 
 class CommentBody(Input):
@@ -133,6 +136,10 @@ class Review:
     @property
     def result(self) -> Future:
         return self.discussion.terminal
+
+    @property
+    def binding_status(self) -> str:
+        return "verified" if self.spec.binding else "unverified"
 
     def __post_init__(self, expected_sha256: str | None) -> None:
         if expected_sha256 is not None and expected_sha256 != self.snapshot.ref.sha256:
@@ -233,6 +240,7 @@ class Review:
         return {
             "id": self.id,
             "version": self.spec.version,
+            "binding_status": self.binding_status,
             "title": self.spec.title,
             "summary": self.spec.summary.model_dump() if self.spec.summary else None,
             "route": self.spec.route,

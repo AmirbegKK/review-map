@@ -849,7 +849,8 @@ async function submit(outcome) {
 async function init() {
   try {
     map = await request("map");
-    $("unverified-map").hidden = map.version === 2;
+    const verified = map.binding_status === "verified";
+    $("unverified-map").hidden = verified;
     if (map.discussion && typeof LineNotes !== "undefined") notes = new LineNotes(map.discussion, feedbackState);
     $("map-title").textContent = map.title;
     document.title = `${map.title} · Review Map`;
@@ -866,7 +867,7 @@ async function init() {
       setSummary($("toggle-summary").getAttribute("aria-expanded") === "true");
     });
     const target = map.snapshot.target === "worktree" ? "worktree" : map.snapshot.target.slice(0, 8);
-    const binding = map.version === 2 ? "Привязки сверены со снимком" : "Привязки не проверены";
+    const binding = verified ? "Привязки сверены со снимком" : "Привязки не проверены";
     $("snapshot-caption").textContent = `${map.snapshot.base.slice(0, 8)} → ${target} · ${binding}`;
     for (const [i, pid] of map.route.entries()) {
       const p = map.points[pid], link = button("", () => go(pid));

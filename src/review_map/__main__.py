@@ -16,7 +16,7 @@ from pydantic import Field
 from .authoring import load_review, prepare, validate
 from .checks import REVIEW_TASK
 from .integrity import Digest
-from .review import AuthoredMap, SnapshotID, Store
+from .review import AuthoredMap, MapSpec, SnapshotID, Store
 from .snapshot import Git, ReviewError, Snapshot
 from .web import LocalWeb
 
@@ -28,13 +28,13 @@ def make_mcp(git: Git, store: Store, web: LocalWeb, browser: bool) -> FastMCP:
             "Open decision-first review for code you just wrote when the user asks for review. "
             "Start by explaining why the change was needed and the concrete outcome in plain language. "
             "Prepare a snapshot. Read code via read_review_source, not the current workspace. "
-            "Author one point per behavior decision, not per file. Pass the prepared sha256 "
-            "as expected_sha256 when opening a new map. Never rebind a stale map. "
+            "Author one point per behavior decision, not per file. Use create_review_map with "
+            "the prepared sha256 for new drafts. Use open_review_map only for saved maps. "
             "Use point.symbol_notes to explain domain types, enum values and the constants or "
             "lookup tables that determine behavior, with declarations from the snapshot. "
             "Link supporting functions and tests by exact ranges; keep them out of the main route. "
             "Say why you chose a behavior, not just what the code does; leave unknown intent unset. "
-            "Present the URL immediately. On open_review_map, delegate the returned "
+            "Present the URL immediately. After creating or opening a map, delegate the returned "
             "independent_review job to a separate read-only background agent using the host's "
             "native subagent facility. Pass it the whole job privately. Do not review your own "
             "map in its place or wait for the audit before presenting the map. If background "
@@ -89,14 +89,14 @@ def make_mcp(git: Git, store: Store, web: LocalWeb, browser: bool) -> FastMCP:
         }
 
     @mcp.tool()
-    async def open_review_map(
-        snapshot_id: SnapshotID, map: AuthoredMap, expected_sha256: Digest | None = None
+    async def create_review_map(
+        snapshot_id: SnapshotID, draft: AuthoredMap, expected_sha256: Digest
     ) -> dict[str, Any]:
-        """Open a loopback review UI, returning immediately with a review ID and browser URL.
+        """Bind a new draft to the prepared snapshot and open its loopback review UI.
 
-        For a new draft pass expected_sha256 from prepare_review after checking the frozen
+        Pass expected_sha256 from prepare_review after checking the frozen
         sources. Save the returned version and binding alongside the authored fields for reuse.
-        Supply saved versioned maps intact. Old unbound maps open with a visible warning.
+        Never rebind a saved map; use open_review_map instead.
         Describe the overall problem and outcome in 1–2 sentences each, in the reviewer's language.
         For a refactor, name the maintenance problem rather than claiming a user-facing fix.
         Use the exact sources captured by prepare_review. Supply 1–25 focus lines per point,
@@ -113,8 +113,22 @@ def make_mcp(git: Git, store: Store, web: LocalWeb, browser: bool) -> FastMCP:
         For an external definition omit the anchor rather than guessing.
         Do not send a point per changed file or invent rationale.
         """
+        return await present(snapshot_id, MapSpec(**draft.model_dump()), expected_sha256)
+
+    @mcp.tool()
+    async def open_review_map(snapshot_id: SnapshotID, map: MapSpec) -> dict[str, Any]:
+        """Reopen an existing map unchanged, returning a review ID and browser URL.
+
+        Prepare its saved Git range first. A mismatched binding is an error. Old maps without
+        a binding open as unverified, with a visible warning. Use create_review_map for drafts.
+        """
+        return await present(snapshot_id, map)
+
+    async def present(
+        snapshot_id: str, spec: MapSpec, expected_sha256: str | None = None
+    ) -> dict[str, Any]:
         review = await asyncio.to_thread(
-            store.open, snapshot_id, map, live=True, expected_sha256=expected_sha256
+            store.open, snapshot_id, spec, live=True, expected_sha256=expected_sha256
         )
         url = web.url(review.id)
         if browser:
@@ -123,6 +137,7 @@ def make_mcp(git: Git, store: Store, web: LocalWeb, browser: bool) -> FastMCP:
             "review_id": review.id,
             "url": url,
             "snapshot_id": snapshot_id,
+            "status": review.binding_status,
             "version": review.spec.version,
             "binding": review.spec.binding.model_dump() if review.spec.binding else None,
             "independent_review": {
