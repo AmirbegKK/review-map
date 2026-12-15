@@ -32,7 +32,6 @@ umask 077
 set -C
 exec 3> "$output"
 trap 'touch "$dir/stopped"' EXIT
-engine=git+https://github.com/AmirbegKK/review-map.git@5e460932795e6707ce58b783a911cbd479db31b8
-uvx --no-config --python 3.12 --from "$engine" review-map show --map "$dir/map.json" "$@" >&3
+sh "$(dirname "$0")/engine.sh" show --map "$dir/map.json" "$@" >&3
 # Keep a full copy for clients that truncate long tool results.
 tail -n +2 "$output"

@@ -102,6 +102,7 @@ def test_offline_viewer_returns_saved_notes_on_finish(repo, spec, browser_page, 
             ).strip()
             page = browser_page
             page.goto(url)
+            page.get_by_text("Карта без привязки к версии", exact=False).wait_for()
             code = page.locator("#source")
             code.get_by_role("button", name="Обсудить строку 2, Стало", exact=True).click()
             code.get_by_role("textbox").fill("Почему именно 403?")

@@ -5,6 +5,10 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from review_map.authoring import validate
+from review_map.review import MapSpec, Review
+from review_map.snapshot import Git, Snapshot
+
 
 def main() -> None:
     with TemporaryDirectory(prefix="review-map-demo-") as directory:
@@ -28,6 +32,11 @@ def main() -> None:
         )
         git("add", "retry.py", "test_retry.py")
         git("commit", "-qm", "Stop retrying forbidden requests")
+        # The demo's commits are new on every run. Bind the example to this exact pair.
+        snapshot = Snapshot.capture(Git(repo), "HEAD^", "HEAD")
+        draft = MapSpec.model_validate_json(Path(__file__).with_name("retry.json").read_bytes())
+        bound = repo / "map.json"
+        validate(Review(snapshot, draft, expected_sha256=snapshot.ref.sha256), bound)
         subprocess.run(
             [
                 sys.executable,
@@ -36,12 +45,8 @@ def main() -> None:
                 "show",
                 "--repo",
                 directory,
-                "--base",
-                "HEAD^",
-                "--target",
-                "HEAD",
                 "--map",
-                str(Path(__file__).with_name("retry.json")),
+                str(bound),
                 *sys.argv[1:],
             ],
             check=True,

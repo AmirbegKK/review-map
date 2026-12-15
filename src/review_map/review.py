@@ -4,16 +4,17 @@ from __future__ import annotations
 
 import re
 from concurrent.futures import Future
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from threading import Lock
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 from uuid import uuid4
 
-from pydantic import Field, StringConstraints
+from pydantic import Field, StringConstraints, model_validator
 
 from .anchors import Anchor, Input
 from .checks import ReviewCheck
 from .discussion import Discussion
+from .integrity import MapBinding, point_digest
 from .snapshot import ReviewError, Snapshot
 
 PointID = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9_-]{1,48}$")]
@@ -55,15 +56,26 @@ class ReviewSummary(Input):
     outcome: BriefText = Field(description="What concrete change addresses that problem now?")
 
 
-class MapSpec(Input):
+class MapContent(Input):
     title: Label
-    summary: ReviewSummary | None = None  # Saved maps from the first prototype can still be opened.
     points: list[Point] = Field(min_length=1, max_length=40)
     route: list[PointID] = Field(min_length=1, max_length=15)
 
 
-class AuthoredMap(MapSpec):
+class AuthoredMap(MapContent):
     summary: ReviewSummary = Field(description="The whole change in two short, factual notes.")
+
+
+class MapSpec(MapContent):
+    version: int = Field(default=1, strict=True, ge=1, le=2)
+    binding: MapBinding | None = None
+    summary: ReviewSummary | None = None  # Saved maps from the first prototype can still be opened.
+
+    @model_validator(mode="after")
+    def check_version(self) -> Self:
+        if (self.version == 2) != (self.binding is not None):
+            raise ValueError("Only version 2 maps have a binding, and it is required.")
+        return self
 
 
 class CommentBody(Input):
@@ -117,6 +129,7 @@ class Review:
     id: str = field(default_factory=lambda: uuid4().hex)
     points: dict[str, ResolvedPoint] = field(init=False)
     live: bool = field(default=False, kw_only=True)
+    expected_sha256: InitVar[str | None] = field(default=None, kw_only=True)
     discussion: Discussion = field(default_factory=Discussion, init=False)
     check: ReviewCheck = field(default_factory=ReviewCheck, init=False)
 
@@ -124,7 +137,31 @@ class Review:
     def result(self) -> Future:
         return self.discussion.terminal
 
-    def __post_init__(self) -> None:
+    @property
+    def binding_status(self) -> str:
+        return "verified" if self.spec.binding else "unverified"
+
+    def __post_init__(self, expected_sha256: str | None) -> None:
+        if expected_sha256 is not None and expected_sha256 != self.snapshot.ref.sha256:
+            raise ReviewError("Снимок изменился после подготовки. Составьте карту заново.")
+        saved = self.spec.binding
+        try:
+            self._resolve_points()
+        except ReviewError as exc:
+            if saved and saved.snapshot != self.snapshot.ref:
+                raise saved.snapshot.stale(str(exc)) from exc
+            raise
+        if saved is not None or expected_sha256 is not None:
+            current = MapBinding(
+                snapshot=self.snapshot.ref,
+                points={pid: point_digest(point) for pid, point in self.points.items()},
+            )
+            if saved is not None:
+                saved.verify(current)
+            else:
+                self.spec = self.spec.model_copy(update={"version": 2, "binding": current})
+
+    def _resolve_points(self) -> None:
         declared = {point.id: point for point in self.spec.points}
         if len(declared) != len(self.spec.points):
             raise ReviewError("Point ids must be unique.")
@@ -202,6 +239,8 @@ class Review:
         anchored = {point.point.focus.path for point in self.points.values()}
         return {
             "id": self.id,
+            "version": self.spec.version,
+            "binding_status": self.binding_status,
             "title": self.spec.title,
             "summary": self.spec.summary.model_dump() if self.spec.summary else None,
             "route": self.spec.route,
@@ -349,8 +388,14 @@ class Store:
             raise ReviewError("Unknown snapshot. Prepare a new snapshot before opening a map.")
         return item
 
-    def open(self, sid: str, spec: MapSpec, *, live: bool = False) -> Review:
-        item = Review(self.snapshot(sid), spec, live=live)
+    def open(
+        self, sid: str, spec: MapSpec, *, live: bool = False, expected_sha256: str | None = None
+    ) -> Review:
+        item = Review(self.snapshot(sid), spec, live=live, expected_sha256=expected_sha256)
+        self.register(item)
+        return item
+
+    def register(self, item: Review) -> None:
         with self.lock:
             if len(self.reviews) >= self.max_entries:
                 finished = next(
@@ -360,7 +405,6 @@ class Store:
                     raise ReviewError("Too many open reviews; finish one in the browser first.")
                 del self.reviews[finished]
             self.reviews[item.id] = item
-        return item
 
     def find(self, rid: str) -> Review | None:
         if not re.fullmatch(r"[a-f0-9]{32}", rid):

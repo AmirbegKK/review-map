@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from . import ReviewError
 from .comparison import LineComparison
+from .integrity import SnapshotRef
 
 MAX_FILE_BYTES = 512 * 1024
 MAX_CAPTURE_BYTES = 8 * 1024 * 1024
@@ -235,11 +236,14 @@ class Snapshot:
             raise ReviewError(f"No {side} source for {path}")
         return source
 
+    @cached_property
+    def ref(self) -> SnapshotRef:
+        return SnapshotRef.capture(self)
+
     def summary(self) -> dict:
         return {
             "snapshot_id": self.id,
-            "base": self.base,
-            "target": self.target or "worktree",
+            **self.ref.model_dump(),
             "changes": [
                 {"path": path, "status": change.status} for path, change in self.changes.items()
             ],
