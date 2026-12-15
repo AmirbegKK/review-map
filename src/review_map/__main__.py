@@ -8,13 +8,15 @@ import json
 import sys
 import webbrowser
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field
 
+from .authoring import load_review, prepare, validate
 from .checks import REVIEW_TASK
-from .review import AuthoredMap, MapSpec, SnapshotID, Store
+from .integrity import Digest
+from .review import AuthoredMap, SnapshotID, Store
 from .snapshot import Git, ReviewError, Snapshot
 from .web import LocalWeb
 
@@ -25,7 +27,9 @@ def make_mcp(git: Git, store: Store, web: LocalWeb, browser: bool) -> FastMCP:
         instructions=(
             "Open decision-first review for code you just wrote when the user asks for review. "
             "Start by explaining why the change was needed and the concrete outcome in plain language. "
-            "Prepare a snapshot, then author a map with one point per behavior decision, not per file. "
+            "Prepare a snapshot. Read code via read_review_source, not the current workspace. "
+            "Author one point per behavior decision, not per file. Pass the prepared sha256 "
+            "as expected_sha256 when opening a new map. Never rebind a stale map. "
             "Use point.symbol_notes to explain domain types, enum values and the constants or "
             "lookup tables that determine behavior, with declarations from the snapshot. "
             "Link supporting functions and tests by exact ranges; keep them out of the main route. "
@@ -57,9 +61,42 @@ def make_mcp(git: Git, store: Store, web: LocalWeb, browser: bool) -> FastMCP:
         return snapshot.summary()
 
     @mcp.tool()
-    async def open_review_map(snapshot_id: SnapshotID, map: AuthoredMap) -> dict[str, Any]:
+    async def read_review_source(
+        snapshot_id: SnapshotID,
+        path: Annotated[str, Field(min_length=1, max_length=1024)],
+        side: Literal["old", "new"] = "new",
+        start_line: Annotated[int, Field(ge=1)] = 1,
+        end_line: Annotated[int, Field(ge=1)] | None = None,
+    ) -> dict[str, Any]:
+        """Read 1–200 inclusive lines from prepare_review, including unchanged Git files.
+
+        Omit end_line for up to 200 lines. Use old for deletions. No working files are read.
+        """
+        snapshot = store.snapshot(snapshot_id)
+        source = await asyncio.to_thread(snapshot.source, path, side)
+        lines = source.lines
+        end = end_line if end_line is not None else min(len(lines), start_line + 199)
+        if not (start_line <= end <= len(lines) and end - start_line < 200):
+            raise ReviewError(f"Expected 1–200 existing lines of {path} ({len(lines)} lines).")
+        return {
+            "snapshot_id": snapshot.id,
+            "path": path,
+            "side": side,
+            "start_line": start_line,
+            "end_line": end,
+            "total_lines": len(lines),
+            "lines": lines[start_line - 1 : end],
+        }
+
+    @mcp.tool()
+    async def open_review_map(
+        snapshot_id: SnapshotID, map: AuthoredMap, expected_sha256: Digest | None = None
+    ) -> dict[str, Any]:
         """Open a loopback review UI, returning immediately with a review ID and browser URL.
 
+        For a new draft pass expected_sha256 from prepare_review after checking the frozen
+        sources. Save the returned version and binding alongside the authored fields for reuse.
+        Supply saved versioned maps intact. Old unbound maps open with a visible warning.
         Describe the overall problem and outcome in 1–2 sentences each, in the reviewer's language.
         For a refactor, name the maintenance problem rather than claiming a user-facing fix.
         Use the exact sources captured by prepare_review. Supply 1–25 focus lines per point,
@@ -76,7 +113,9 @@ def make_mcp(git: Git, store: Store, web: LocalWeb, browser: bool) -> FastMCP:
         For an external definition omit the anchor rather than guessing.
         Do not send a point per changed file or invent rationale.
         """
-        review = await asyncio.to_thread(store.open, snapshot_id, map, live=True)
+        review = await asyncio.to_thread(
+            store.open, snapshot_id, map, live=True, expected_sha256=expected_sha256
+        )
         url = web.url(review.id)
         if browser:
             await asyncio.to_thread(launch_browser, url)
@@ -84,6 +123,8 @@ def make_mcp(git: Git, store: Store, web: LocalWeb, browser: bool) -> FastMCP:
             "review_id": review.id,
             "url": url,
             "snapshot_id": snapshot_id,
+            "version": review.spec.version,
+            "binding": review.spec.binding.model_dump() if review.spec.binding else None,
             "independent_review": {
                 "dispatch": "Start a separate background reviewer now; give it this job.",
                 "task": REVIEW_TASK,
@@ -141,21 +182,40 @@ def main() -> None:
     commands = parser.add_subparsers(dest="command", required=True)
     serve = commands.add_parser("serve", help="run the MCP stdio server")
     show = commands.add_parser("show", help="preview a JSON map without an MCP client")
-    for cmd in (serve, show):
+    capture = commands.add_parser("prepare", help="export frozen sources for authoring")
+    check = commands.add_parser("validate", help="check a map without starting the browser")
+    for cmd in (serve, show, capture, check):
         cmd.add_argument("--repo", type=Path, default=Path.cwd(), help="Git checkout or worktree")
+    for cmd in (serve, show):
         cmd.add_argument("--no-browser", action="store_true", help="only return or print the URL")
-    show.add_argument("--base", default="HEAD")
-    show.add_argument("--target")
-    show.add_argument("--map", type=Path, required=True)
+    for cmd in (show, capture, check):
+        cmd.add_argument("--base", help="base commit (default: saved range or HEAD)")
+        cmd.add_argument("--target", help="target commit instead of the worktree")
+    for cmd in (show, check):
+        cmd.add_argument("--map", type=Path, required=True)
+    capture.add_argument(
+        "--output", type=Path, required=True, help="new directory outside the repo"
+    )
+    check.add_argument("--prepared", type=Path, help="bind a draft to these prepared sources")
+    check.add_argument("--output", type=Path, help="save a verified map to a new file")
     args = parser.parse_args()
     try:
         git = Git(args.repo)
+        if args.command == "prepare":
+            snapshot = Snapshot.capture(
+                git, args.base if args.base is not None else "HEAD", args.target
+            )
+            print(json.dumps(prepare(snapshot, args.output), ensure_ascii=False))
+            return
         store = Store()
-        if args.command == "show":
-            spec = MapSpec.model_validate_json(args.map.read_bytes())
-            snapshot = Snapshot.capture(git, args.base, args.target)
-            store.add_snapshot(snapshot)
-            review = store.open(snapshot.id, spec)
+        if args.command != "serve":
+            review = load_review(
+                git, args.map, args.base, args.target, getattr(args, "prepared", None)
+            )
+            if args.command == "validate":
+                print(json.dumps(validate(review, args.output), ensure_ascii=False))
+                return
+            store.register(review)
         web = LocalWeb(store)
         web.start()
         try:

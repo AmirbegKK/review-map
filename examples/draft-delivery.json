@@ -1,4 +1,27 @@
 {
+  "version": 2,
+  "binding": {
+    "snapshot": {
+      "base": "8f56693bb2aea2579f3af464573d5109582b0344",
+      "target": "2714670fe51cc65d07bed5c34dc0817b073368f1",
+      "sha256": "8964076de5bc05d3207e9886035f66088acb997b0c8b092bc7f103ef53577e1a"
+    },
+    "points": {
+      "queue": "7aa5f0117e6f7faa59f5ebc600034f3110d5e8834537b46333317ed50ad3d4f6",
+      "notice": "931888b904687218a179623fc045716e8606f9e79b6859d233cb86a771ecf94a",
+      "queue-test": "1a65a30755d9f525bc87a11c930f28cfa54d40685b6f415396dc261c17326e1b",
+      "range": "16d1594e86ee1debc5cc0f4aae93b50ee408f47602359b4fe84df99aee897a5e",
+      "pick": "72ae52f6a0cefe0b701ce9d992f491caf645d80696181e4380a8fdb15217ee69",
+      "selection": "676181ec1299e156e082d2295802ff938136707f767a4523beb7033fe3b66597",
+      "editor": "d93cac96357ce0f815058a69217673250204aaee1ab94cb5242eedc812f77709",
+      "collapse-test": "8c5a96a23190042de94f6d7e71754eddd27bd16b54ff114c786e5603e74ac93e",
+      "range-test": "9a5d7567f6139fe35e55475417a5f4b5b25f54ae844b0b735d122a6df97b0ff9",
+      "receipt": "e69eea4362db6645135e2b9e437d2f89e3567b186e91b79080e42521db09ab73",
+      "ingest": "4d63525ab5480546cf72fc7b82d395caaf77c43d4c16dd9f64e6282cbaacdaef",
+      "server": "50bb52741709f8419119b67ba84eaae8160db8c0c22d9e49a7cf54d43e8bf372",
+      "receipt-test": "38f36675f63329bede7e848c955c328f8d85bb62f7c3da8834543aef17314b91"
+    }
+  },
   "title": "Что происходит с черновиком, пока идёт запрос",
   "summary": {
     "problem": "Групповая отправка могла отправить уже удалённый вопрос. После ошибки незаметно сохранялся режим «Диапазон», а позднее подтверждение старого текста могло стереть новое уточнение.",
