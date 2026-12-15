@@ -114,21 +114,29 @@ not authorize editing the project.
 
 ## 4. Reopen an existing map
 
-Use the supplied file unchanged and the requested checkout root as `REPO`.
-Choose live or local mode as in section 2. Omit range flags to use a saved
-range; if the user requests a specific comparison, pass those exact endpoints.
-For unbound maps confirm the intended range if unclear.
+Use the supplied JSON unchanged. Choose the mode as in section 2. A comparison
+requested by the reader takes precedence over the saved range. For an unbound
+map confirm the intended range if unclear. If the result is `unverified`, tell
+the reader. On mismatch stop, report the error and offer the original range
+or a new review. Never strip or recreate a binding to bypass a mismatch.
+
+**Live:** use MCP directly. Take `base` and `target` from the request or, by
+default, `binding.snapshot`. Call `prepare_review(base, target?)` afresh, omitting
+`target` for `worktree`. Pass that ID and the whole JSON to `open_review_map`.
+This verifies the supplied snapshot; reusing an old ID would not check today's
+working files. Continue at step 2 of section 3b.
+
+**Local:** use the requested checkout root as `REPO`. Run **one** validation:
 
 ```sh
+# Saved range
 sh "$SKILL/scripts/engine.sh" validate --repo "$REPO" --map "$FILE"
+# Explicit commits
+sh "$SKILL/scripts/engine.sh" validate --repo "$REPO" --map "$FILE" --base "$BASE" --target "$TARGET"
+# Explicit base to working files
+sh "$SKILL/scripts/engine.sh" validate --repo "$REPO" --map "$FILE" --base "$BASE"
 ```
 
-On mismatch, report the error and offer the original range or a new review.
-Never strip or recreate a binding to bypass a mismatch. Tell the reader when
-`status=unverified`. Use the validated `snapshot.base` and `snapshot.target`
-below, omitting the target argument for `worktree`.
-
-- **Live:** call `prepare_review` for that range, then `open_review_map(snapshot_id,
-  map)` with the saved map intact. Continue at step 2 of section 3b.
-- **Local:** copy the file to a fresh private `$DIR/map.json` outside the repo.
-  Start at the viewer in 3a, supplying `--base` and, for a commit target, `--target`.
+Copy the file to a fresh private `$DIR/map.json` outside the repo. Start at the
+viewer in 3a, appending `--base` with the validated `snapshot.base` and, for a
+commit target, `--target` with `snapshot.target`.
