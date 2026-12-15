@@ -203,3 +203,25 @@ def test_missing_text_does_not_hide_a_mode_change(repo, large):
             patch = snapshot.changes[file.name].diff(file.name, full=full)
             assert patch.startswith("old mode 100755\nnew mode 100644\nText diff unavailable:")
             assert ("512 KiB" if large else "binary") in patch
+
+
+def test_link_checked_out_as_text_retains_its_git_type(repo):
+    git_at(repo, "config", "core.symlinks", "true")
+    link = repo / "shortcut"
+    link.symlink_to("logic.py")
+    git_at(repo, "add", link.name)
+    git_at(repo, "commit", "-qm", "Add link", "--", link.name)
+    git_at(repo, "config", "core.symlinks", "false")
+    link.unlink()
+    git_at(repo, "checkout", "HEAD", "--", link.name)
+    assert link.is_file() and not link.is_symlink()
+    link.write_text("test_retry.py")
+    change = Snapshot.capture(Git(repo), "HEAD").changes[link.name]
+    assert change.before.mode == change.after.mode == "120000"
+    assert change.after.text is None and change.after.unavailable == "symlink"
+    assert "new mode" not in change.diff(link.name)
+
+    git_at(repo, "config", "core.symlinks", "true")
+    replaced = Snapshot.capture(Git(repo), "HEAD").changes[link.name]
+    assert "old mode 120000\nnew mode 100644" in replaced.diff(link.name)
+    assert replaced.after.text == "test_retry.py"

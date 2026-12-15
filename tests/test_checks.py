@@ -191,7 +191,7 @@ def test_partial_report_names_gaps_and_deduplicates_declarations(repo, trial_spe
         "map_received": True,
         "files": 1,
         "total_files": 4,
-        "missing_files": ["obsolete.py", "test_retry.py"],
+        "missing_files": ["binary", "obsolete.py", "test_retry.py"],
         "unreadable_files": ["binary"],
         "missing_modes": [],
         "omitted_paths": 1,
@@ -421,6 +421,7 @@ def test_legacy_snapshot_without_file_modes_requires_partial_coverage(repo, spec
 def test_retry_of_accepted_report_needs_no_git_and_rejects_changed_input(
     repo, spec, tmp_path_factory
 ):
+    (repo / "binary").write_bytes(b"a\0b")
     review = Review(Snapshot.capture(Git(repo), "HEAD"), spec)
     key = review.check.dispatch()
     review.check.publish(CheckReport(status="running"), key)
@@ -434,14 +435,17 @@ def test_retry_of_accepted_report_needs_no_git_and_rejects_changed_input(
         status="partial",
         note="Нет времени",
         findings=[finding],
-        receipts=[review.check.receipt(key)],
+        receipts=[review.check.receipt(key), review.check.receipt(key, "binary")],
     )
     saved = review.check.publish(report, key)
+    assert saved["coverage"]["files"] == 0
+    assert "binary" not in saved["coverage"]["missing_files"]
+    assert saved["coverage"]["unreadable_files"] == ["binary"]
     repo.rename(tmp_path_factory.mktemp("removed") / "checkout")
     assert review.check.publish(report, key) == saved
     assert saved["findings"][0]["excerpt"] == ["ignored.txt"]
     with pytest.raises(ReviewError, match="final report"):
-        review.check.publish(report.model_copy(update={"receipts": []}), key)
+        review.check.publish(report.model_copy(update={"receipts": report.receipts[:1]}), key)
     report.findings[0].text = "Другой текст"
     with pytest.raises(ReviewError, match="final report"):
         review.check.publish(report, key)

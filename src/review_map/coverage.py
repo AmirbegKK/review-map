@@ -70,7 +70,8 @@ class Coverage:
             raise ReviewError("Use unique point IDs from this map.")
         if points and None not in received:
             raise ReviewError("Include the map receipt before declaring checked points.")
-        missing = self._files - received - self._unreadable
+        # A receipt for an unreadable file proves delivery of its metadata, not text.
+        missing = self._files - received
         unchecked = self._points - points
         if complete and (self._omitted or self._unreadable or self._missing_modes):
             raise ReviewError("Missing files, text or file modes require a partial report.")
@@ -81,7 +82,7 @@ class Coverage:
             )
         return {
             "map_received": None in received,
-            "files": len(self._files) - len(missing) - len(self._unreadable),
+            "files": len(self._files - missing - self._unreadable),
             "total_files": len(self._files),
             "missing_files": sorted(missing),
             "unreadable_files": sorted(self._unreadable),

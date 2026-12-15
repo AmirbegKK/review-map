@@ -177,7 +177,8 @@ class Git:
             if not parent.is_relative_to(self.root):
                 return Source(None, 0, "path leaves the worktree", git_mode)
             mode = file.lstat().st_mode
-            if stat.S_ISLNK(mode):
+            # With core.symlinks=false Git checks out a link as a regular file.
+            if stat.S_ISLNK(mode) or git_mode == "120000":
                 return Source(None, 0, "symlink", "120000")
             if not stat.S_ISREG(mode):
                 return Source(None, 0, "not a regular file", git_mode)
@@ -189,7 +190,7 @@ class Git:
                     return Source(None, 0, "not a regular file", git_mode)
                 # Git supplies the effective mode even with core.fileMode=false.
                 # Untracked additions have no index entry yet.
-                if git_mode not in {"100644", "100755"}:
+                if git_mode is None:
                     git_mode = "100755" if info.st_mode & stat.S_IXUSR else "100644"
                 if info.st_size > MAX_FILE_BYTES:
                     return Source(None, info.st_size, "file exceeds 512 KiB", git_mode)
