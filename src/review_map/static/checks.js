@@ -5,7 +5,7 @@ function watchReviewCheck(initial, live) {
   const panel = $("review-check"), summary = $("check-status"), body = $("check-body");
   const labels = {
     not_started: "Не запускалась", running: "В работе", complete: "Завершена",
-    partial: "Проверено частично", failed: "Не завершена", stalled: "Нет результата более 30 минут",
+    partial: "Проверено частично", failed: "Не завершена", interrupted: "Прервана", stalled: "Нет результата более 30 минут",
   };
   let state;
   function display(report) {

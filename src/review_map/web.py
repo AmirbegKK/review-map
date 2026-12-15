@@ -95,7 +95,11 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             self.json(404, {"error": "Review not found; open it again from OpenCode."})
             return
-        review = self.server.store.by_access(token) if prefix == "" and namespace == "r" else None
+        review = None
+        if prefix == "" and namespace == "r":
+            # A paused session can only acknowledge a retry of the same submission.
+            receipt = self.command == "POST" and endpoint == "api/submit"
+            review = self.server.store.by_access(token, receipt=receipt)
         if review is None:
             self.json(404, {"error": "Review not found; open it again from OpenCode."})
             return

@@ -835,6 +835,21 @@ function go(pid, force = false) {
   restore(state);
 }
 
+async function submitOutcome(outcome) {
+  const body = JSON.stringify({outcome, comments: [], revision: journal?.revision});
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await request("submit", {method: "POST", headers: {"Content-Type": "application/json"}, body});
+      return true;
+    } catch (error) {
+      // The viewer may already have exited after committing a pause. Retry the
+      // same receipt once, then keep the saved page read-only if still uncertain.
+      if (outcome !== "paused" || (error.status && error.status < 500 && error.status !== 404)) throw error;
+    }
+  }
+  return false;
+}
+
 async function submit(outcome) {
   if (busy) return;
   if (outcome === "cancelled" && notes?.unsent.length && !window.confirm("Отменить ревью и удалить неотправленные черновики?")) return;
@@ -857,13 +872,11 @@ async function submit(outcome) {
       notes.refresh();
       await journal.flush();
     }
-    await request("submit", {
-      method: "POST", headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({outcome, comments: [], revision: journal?.revision}),
-    });
+    const confirmed = await submitOutcome(outcome);
     map.finished = true;
     if (notes) { notes.finished = true; notes.drafts.clear(); notes.refresh(); }
-    notice(outcome === "paused" ? `Ревью сохранено. Попросите агента: «Продолжи ревью ${map.id}».`
+    notice(!confirmed ? `Правки сохранены. Пауза не подтверждена. Обновите страницу или продолжите ревью по ID ${map.id}.`
+      : outcome === "paused" ? `Ревью сохранено. Попросите агента: «Продолжи ревью ${map.id}».`
       : outcome === "cancelled" ? "Ревью отменено." : "Ревью завершено.");
   } catch (error) {
     notice(error.message);

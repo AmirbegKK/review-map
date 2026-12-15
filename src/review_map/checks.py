@@ -37,6 +37,8 @@ def excerpt(snapshot: Snapshot, anchor: Anchor, limit: int) -> list[str]:
 
 
 class ReviewCheck:
+    startable = {"not_started", "interrupted"}
+
     def __init__(self, save: Callable[..., None]) -> None:
         self.save = save
         self.worker_key = token_urlsafe(32)
@@ -47,7 +49,7 @@ class ReviewCheck:
     def restore(self, report: dict) -> None:
         if report["status"] == "running":
             report = {
-                "status": "failed",
+                "status": "interrupted",
                 "note": "Сессия прервалась до получения отчёта.",
                 "findings": [],
             }
@@ -85,7 +87,7 @@ class ReviewCheck:
         with self._lock:
             if payload == self._report:
                 return self._report
-            if self._report["status"] not in {"running", "not_started"}:
+            if self._report["status"] != "running" and self._report["status"] not in self.startable:
                 raise ReviewError("This check already has a final report.")
             self.save(report=payload)
             if report.status == "running":

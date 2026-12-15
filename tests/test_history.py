@@ -18,6 +18,7 @@ from review_map.checks import CheckReport
 from review_map.review import Checkpoint, LineMessage, Review, Store, Submission
 from review_map.snapshot import Git, Snapshot
 from review_map.storage import History
+from review_map.web import LocalWeb
 
 
 def saved_review(repo, spec):
@@ -113,7 +114,7 @@ def test_acknowledgement_and_edited_draft_survive_restart(repo, spec):
 
     resumed = History().resume(review.id)
     assert resumed.post_message(sent) == posted
-    assert resumed.check.read()["status"] == "failed"
+    assert resumed.check.read()["status"] == "interrupted"
     assert resumed.discussion.read()["cursor"] == 1
     assert "таймаут" not in json.dumps(resumed.reading_material(), ensure_ascii=False)
     (restored,) = resumed.as_dict()["discussion"]["reader"]["drafts"]
@@ -188,7 +189,7 @@ def test_mcp_resumes_only_this_checkout_and_skips_answered_questions(repo, spec)
         for text in ("Первый", "Второй")
     ]
     review.discussion.reply(questions[0]["id"], "Уже ответили")
-    review.check.publish(CheckReport(status="complete"), review.snapshot, review.points)
+    review.check.publish(CheckReport(status="running"), review.snapshot, review.points)
     store.close()
     (repo / "logic.py").unlink()
 
@@ -209,7 +210,15 @@ def test_mcp_resumes_only_this_checkout_and_skips_answered_questions(repo, spec)
             listed = await tool(session, "list_reviews", {})
             assert [r["id"] for r in listed["reviews"]] == [review.id]
             opened = await tool(session, "resume_review", rid)
-            assert not opened["finished"] and "independent_review" not in opened
+            assert not opened["finished"]
+            job = opened["independent_review"]
+            assert job["worker_key"] != review.check.worker_key
+            for status in ("running", "complete"):
+                open_http(
+                    job["report_url"],
+                    data=json.dumps({"status": status}).encode(),
+                    headers={"Content-Type": "application/json", "X-Review-Key": job["worker_key"]},
+                )
             assert review.id not in opened["url"]
             material = open_http(opened["url"] + "api/map")
             assert "403" in material["points"]["retry"]["excerpt"][0]
@@ -235,6 +244,8 @@ def test_mcp_resumes_only_this_checkout_and_skips_answered_questions(repo, spec)
             assert expired.value.code == 404
             resumed = await tool(session, "resume_review", rid)
             assert resumed["url"] != opened["url"] and not resumed["finished"]
+            assert "independent_review" not in resumed
+            assert (await tool(session, "resume_review", rid))["url"] == resumed["url"]
         async with server() as session:
             again = await tool(session, "resume_review", rid)
             assert again["url"] != opened["url"]
@@ -371,3 +382,60 @@ def test_lost_receipt_then_restart_in_full_patch(repo, spec, browser_page):
         page.locator("#submit").click()
         result = json.loads(process.communicate(timeout=10)[0])
         assert [c["text"] for c in result["comments"]] == ["Первый вопрос", "Дополнение"]
+
+
+def test_missing_review_does_not_evict_an_open_archive(repo, spec):
+    store, original = saved_review(repo, spec)
+    store.max_entries = 1
+    original.submit(Submission(outcome="done"))
+    with pytest.raises(ReviewError, match="не найдено"):
+        store.resume(uuid4().hex)
+    assert store.by_access(original.access) is original
+    store.close()
+
+
+def test_budget_counts_each_unchanged_file_once_across_sides(repo, trial_spec, monkeypatch):
+    snapshot = Snapshot.capture(Git(repo), "HEAD")
+    note = trial_spec.points[0].symbol_notes[0].model_copy(deep=True)
+    note.declaration.side = "old"
+    trial_spec.points[0].symbol_notes.append(note)
+    total = sum((repo / name).stat().st_size for name in ("access.py", "helper.py"))
+    monkeypatch.setattr("review_map.review.MAX_CAPTURE_BYTES", total)
+    assert Review(snapshot, trial_spec).snapshot.context.keys() == {"access.py", "helper.py"}
+    monkeypatch.setattr("review_map.review.MAX_CAPTURE_BYTES", total - 1)
+    with pytest.raises(ReviewError, match="Unchanged map context"):
+        Review(snapshot, trial_spec)
+
+
+def test_pause_receipt_can_be_retried_without_reopening_the_editor(repo, spec, browser_page):
+    expect = pytest.importorskip("playwright.sync_api").expect
+    store, original = saved_review(repo, spec)
+    web = LocalWeb(store)
+    web.start()
+    try:
+        page = browser_page
+        url = web.url(original.id)
+
+        def drop_confirmation(route):
+            assert route.fetch().json()["status"] == "paused"
+            route.abort()
+
+        page.route(url + "api/submit", drop_confirmation, times=1)
+        page.goto(url)
+        code = page.locator("#source")
+        code.get_by_role("button", name="Обсудить строку 2, Стало").click()
+        code.get_by_role("textbox").fill("Оставить до завтра")
+        page.get_by_label("Действия ревью").click()
+        page.get_by_role("button", name="Продолжить позже").click()
+        expect(page.locator("#notice")).to_contain_text("Ревью сохранено")
+        code.get_by_role("button", name="Обсудить строку 3, Стало").click()
+        expect(code.get_by_role("textbox")).to_have_count(0)
+        with pytest.raises(HTTPError) as expired:
+            open_http(url + "api/map")
+        assert expired.value.code == 404
+        resumed = store.resume(original.id)
+        page.goto(web.url(resumed.id))
+        expect(code.get_by_role("textbox")).to_have_value("Оставить до завтра")
+    finally:
+        web.close()
+        store.close()

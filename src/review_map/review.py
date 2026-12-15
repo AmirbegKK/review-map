@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import InitVar, dataclass, field, replace
 from pathlib import Path
@@ -14,9 +15,9 @@ from pydantic import Field, StringConstraints, model_validator
 
 from .anchors import Anchor, Input
 from .checks import ReviewCheck
-from .discussion import Discussion
+from .discussion import MAX_COMMENTS, Discussion
 from .integrity import MapBinding, point_digest
-from .snapshot import ReviewError, Snapshot
+from .snapshot import MAX_CAPTURE_BYTES, ReviewError, Snapshot
 
 if TYPE_CHECKING:
     from .storage import History, Journal
@@ -144,13 +145,13 @@ class ReadingPosition(Input):
 class Checkpoint(Input):
     revision: int = Field(ge=1)
     change_id: SnapshotID | None = None
-    drafts: list[Draft] = Field(max_length=40)
+    drafts: list[Draft] = Field(max_length=MAX_COMMENTS)
     position: ReadingPosition | None = None
 
 
 class Submission(Input):
     outcome: Literal["feedback", "done", "cancelled", "paused"]
-    comments: list[Comment] = Field(default_factory=list, max_length=40)
+    comments: list[Comment] = Field(default_factory=list, max_length=MAX_COMMENTS)
     revision: int | None = None
 
 
@@ -198,6 +199,10 @@ class Review:
     @property
     def result(self) -> Future:
         return self.discussion.terminal
+
+    @property
+    def paused(self) -> bool:
+        return self.result.done() and self.result.result()["status"] == "paused"
 
     @property
     def binding_status(self) -> str:
@@ -254,14 +259,21 @@ class Review:
         self.points = {}
         files: dict[tuple[str, str], list[str]] = {}
         context = {}
+        context_bytes = 0
 
         def lines_for(anchor: Anchor, label: str, max_lines: int) -> list[str]:
+            nonlocal context_bytes
             key = (anchor.path, anchor.side)
             if key not in files:
-                source = self.snapshot.source(*key)
-                files[key] = source.lines
-                if anchor.path not in self.snapshot.changes:
+                source = context.get(anchor.path) or self.snapshot.source(*key)
+                if anchor.path not in self.snapshot.changes and anchor.path not in context:
+                    context_bytes += source.size
+                    if context_bytes > MAX_CAPTURE_BYTES:
+                        raise ReviewError(
+                            "Unchanged map context exceeds 8 MiB; cite fewer unchanged files."
+                        )
                     context[anchor.path] = source
+                files[key] = source.lines
             lines = files[key]
             start, end = anchor.start_line, anchor.end_line
             if not (1 <= start <= end <= len(lines) and end - start < max_lines):
@@ -327,7 +339,11 @@ class Review:
     def as_dict(self) -> dict:
         return {
             **self.reading_material(),
-            "discussion": {**self.discussion.read(with_reader=True), "live": self.live},
+            "discussion": {
+                **self.discussion.read(with_reader=True),
+                "live": self.live,
+                "limit": MAX_COMMENTS,
+            },
             "check": self.check.read(),
             "finished": self.result.done(),
             "saved": self.journal is not None,
@@ -479,6 +495,7 @@ class Store:
         self.snapshots: dict[str, Snapshot] = {}
         self.reviews: dict[str, Review] = {}
         self.lock = Lock()
+        self._opening = Lock()
 
     def add_snapshot(self, item: Snapshot) -> None:
         with self.lock:
@@ -511,48 +528,51 @@ class Store:
         return item
 
     def register(self, item: Review) -> None:
-        with self.lock:
-            self._make_room()
+        def create() -> Review:
             if self.history:
                 item.journal = self.history.create(item)
-            self.reviews[item.id] = item
+            return item
 
-    def _make_room(self) -> None:
-        if len(self.reviews) >= self.max_entries:
-            finished = next((rid for rid, old in self.reviews.items() if old.result.done()), None)
-            if finished is None:
-                raise ReviewError(
-                    "Too many open reviews; finish or pause one in the browser first."
-                )
-            self.reviews.pop(finished).release()
+        self._admit(item.id, create)
 
     def resume(self, rid: str, *, live: bool = False, repo: Path | None = None) -> Review:
-        if not self.history:
+        history = self.history
+        if not history:
             raise ReviewError("History is unavailable.")
-        with self.lock:
-            old = self.reviews.get(rid)
-            if old:
-                if not old.result.done() or old.result.result()["status"] != "paused":
+        return self._admit(rid, lambda: history.resume(rid, live=live, repo=repo))
+
+    def _admit(self, rid: str, load: Callable[[], Review]) -> Review:
+        # Serialize openings, but keep HTTP lookups available during disk I/O.
+        with self._opening:
+            with self.lock:
+                old = self.reviews.get(rid)
+                if old and not old.paused:
                     return old
+                if not old and len(self.reviews) >= self.max_entries:
+                    old = next((r for r in self.reviews.values() if r.result.done()), None)
+                    if not old:
+                        raise ReviewError("Too many open reviews; finish or pause one first.")
+            if old and old.paused:
                 old.release()
-                del self.reviews[rid]
-            self._make_room()
-            item = self.history.resume(rid, live=live, repo=repo)
-            self.reviews[rid] = item
-        return item
+            item = load()
+            with self.lock:
+                if old:
+                    del self.reviews[old.id]
+                self.reviews[rid] = item
+            if old and not old.paused:
+                old.release()
+            return item
 
     def close(self) -> None:
-        with self.lock:
+        with self._opening:
             for item in self.reviews.values():
                 item.release()
 
-    def by_access(self, token: str) -> Review | None:
+    def by_access(self, token: str, *, receipt: bool = False) -> Review | None:
         with self.lock:
             for item in self.reviews.values():
                 if item.access == token:
-                    if item.result.done() and item.result.result()["status"] == "paused":
-                        return None
-                    return item
+                    return item if receipt or not item.paused else None
         return None
 
     def find(self, rid: str) -> Review | None:

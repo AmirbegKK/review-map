@@ -11,6 +11,8 @@ from uuid import uuid4
 
 from .snapshot import ReviewError
 
+MAX_COMMENTS = 40
+
 
 def acknowledged(draft: dict, message: dict) -> bool:
     return (
@@ -78,8 +80,8 @@ class Discussion:
                     raise ReviewError("Это сообщение уже отправлено с другим содержимым.")
             if self.terminal.done():
                 raise ReviewError("Ревью уже завершено.")
-            if sum(m["role"] == "user" for m in self.messages) >= 40:
-                raise ReviewError("В одном ревью можно отправить до 40 комментариев.")
+            if sum(m["role"] == "user" for m in self.messages) >= MAX_COMMENTS:
+                raise ReviewError(f"В одном ревью можно отправить до {MAX_COMMENTS} комментариев.")
             thread = next(
                 (m["thread_id"] for m in self.messages if m["anchor"] == body["anchor"]), body["id"]
             )

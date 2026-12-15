@@ -2,7 +2,7 @@ from uuid import uuid4
 
 import pytest
 
-from review_map.review import LineMessage
+from review_map.review import Checkpoint, LineMessage
 
 
 def hold_requests(page, path):
@@ -200,6 +200,37 @@ def test_reload_recovers_keystrokes_during_a_pending_save(live_review, browser_p
     expect(editor).to_have_value("Не доставлено")
     page.evaluate("() => journal.writing")
     assert review.as_dict()["discussion"]["reader"]["drafts"][0]["text"] == "Не доставлено"
+
+
+def test_full_queue_allows_edits_and_delivery_but_no_extra_draft(live_review, browser_page):
+    expect = pytest.importorskip("playwright.sync_api").expect
+    review, url = live_review
+    drafts = [
+        {
+            "id": uuid4().hex,
+            "kind": "question",
+            "text": f"Вопрос {n}",
+            "point_id": "test",
+            "anchor": {"path": "test_retry.py", "start_line": n, "end_line": n},
+        }
+        for n in range(1, 41)
+    ]
+    review.checkpoint(Checkpoint(revision=1, drafts=drafts))
+    page = browser_page
+    page.goto(url + "#test")
+    page.get_by_role("button", name="Файл", exact=True).click()
+    code = page.locator("#source")
+    code.get_by_role("button", name="Обсудить строку 41, Стало").click()
+    expect(page.locator("#notice")).to_contain_text("Лимит ревью — 40")
+    expect(code.get_by_role("textbox")).to_have_count(0)
+    code.get_by_role("button", name="Обсудить строку 40, Стало").click()
+    editor = code.get_by_role("textbox")
+    editor.fill("Исправленный вопрос")
+    editor.press("Enter")
+    expect(code.locator(".message.user")).to_contain_text("Исправленный вопрос")
+    code.get_by_role("button", name="Обсудить строку 41, Стало").click()
+    expect(editor).to_have_count(0)
+    assert len(review.as_dict()["discussion"]["reader"]["drafts"]) == 39
 
 
 @pytest.mark.parametrize("retry_text", ["Первая версия", "Дополненная версия"])

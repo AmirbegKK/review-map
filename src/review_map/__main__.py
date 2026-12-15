@@ -164,7 +164,7 @@ def make_mcp(git: Git, store: Store, web: LocalWeb, browser: bool) -> FastMCP:
             "version": review.spec.version,
             "binding": review.spec.binding.model_dump() if review.spec.binding else None,
         }
-        if not review.result.done() and review.check.read()["status"] == "not_started":
+        if not review.result.done() and review.check.read()["status"] in review.check.startable:
             response["independent_review"] = {
                 "dispatch": "Start a separate background reviewer now; give it this job.",
                 "task": REVIEW_TASK,

@@ -11,6 +11,7 @@ function setRangeMode(toggle, enabled) {
 class LineNotes {
   constructor(state, changed, saveDrafts) {
     this.live = state.live;
+    this.limit = state.limit;
     this.finished = state.finished;
     this.cursor = state.cursor;
     this.changed = changed;
@@ -45,6 +46,14 @@ class LineNotes {
   label(a) { return `${this.side(a.side)} · стр. ${this.range(a)}`; }
   get unsent() { return [...this.drafts.values()].filter((d) => d.text.trim()); }
   get sending() { return [...this.drafts.values()].some((d) => d.sending); }
+
+  canWrite(draft) {
+    if (draft?.text.trim()) return true;
+    const sent = [...this.messages.values()].filter((m) => m.role === "user").length;
+    if (sent + this.unsent.length < this.limit) return true;
+    notice(`Лимит ревью — ${this.limit} комментариев вместе с черновиками. Можно изменить или удалить черновик.`);
+    return false;
+  }
 
   // One margin entry per source anchor, even if the conversation has several replies.
   index() {
@@ -176,8 +185,9 @@ class LineNotes {
     if (toggle) setRangeMode(toggle, false);
     const previous = this.active.get(root.id);
     const previousDraft = this.drafts.get(previous?.key);
+    const carry = extend && previousDraft && !previousDraft.sending && !this.drafts.has(key);
+    if (!this.canWrite(carry ? previousDraft : this.drafts.get(key))) return;
     if (!this.drafts.has(key)) {
-      const carry = extend && previousDraft && !previousDraft.sending;
       this.drafts.set(key, {
         anchor, key, quote, id: crypto.randomUUID().replaceAll("-", ""), point_id: root.dataset.point || null,
         text: carry ? previousDraft.text : "", kind: carry ? previousDraft.kind : "question",
@@ -403,6 +413,7 @@ class LineNotes {
     const error = element("p", d.error || "", "inline-error");
     error.setAttribute("role", "alert");
     const explain = button("Объяснить код", () => {
+      if (!this.canWrite(d)) return;
       d.text = "Что делает выделенный код и почему здесь выбрано это решение?";
       d.kind = "question"; kind.value = d.kind; input.value = d.text;
       form.requestSubmit();
@@ -414,6 +425,8 @@ class LineNotes {
       explain.hidden = !this.live || Boolean(d.text.trim()) || locked;
     };
     kind.onchange = () => { d.kind = kind.value; this.changed(); };
+    // Another visible editor may have taken the last slot since this one was opened.
+    input.onbeforeinput = (ev) => { if (!this.canWrite(d)) ev.preventDefault(); };
     input.oninput = () => { d.text = input.value; d.error = ""; error.textContent = ""; state(); this.changed(); };
     input.onkeydown = (ev) => {
       if (ev.key !== "Enter" || ev.shiftKey || ev.altKey || ev.isComposing || ev.keyCode === 229) return;
