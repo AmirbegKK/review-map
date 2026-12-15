@@ -365,15 +365,17 @@ def test_slow_source_lookup_cannot_outlive_the_worker(live_review, monkeypatch, 
         assert denied.value.code == 403
 
 
-def test_other_tab_receives_the_final_check_even_with_a_delayed_poll(live_review, browser_page):
+@pytest.mark.parametrize("restore", [False, True])
+def test_delayed_poll_preserves_final_or_restored_report(live_review, browser_page, restore):
     expect = pytest.importorskip("playwright.sync_api").expect
     review, url = live_review
     page = browser_page
     held = []
+    key = review.check.dispatch()
 
     def delay(route):
         # The tab still knows not_started. Hold a real status change, not an unchanged ACK.
-        review.check.publish(CheckReport(status="running"), review.check.dispatch())
+        review.check.publish(CheckReport(status="running"), key)
         held.append((route, route.fetch()))
         page.evaluate("document.body.dataset.held = 'yes'")
 
@@ -382,9 +384,19 @@ def test_other_tab_receives_the_final_check_even_with_a_delayed_poll(live_review
     status = page.locator("#check-status")
     expect(status).to_contain_text("Не запускалась")
     expect(page.locator("body")).to_have_attribute("data-held", "yes")
-    review.submit(Submission(outcome="done"))
-    expect(page.locator("#session-mode")).to_have_text("Закрыто")
-    expect(status).to_contain_text("Прервана")
+    if restore:
+        page.evaluate("window.dispatchEvent(new PageTransitionEvent('pagehide', {persisted:true}))")
+        review.check.publish(CheckReport(status="failed", note="Сбой"), key)
+        fresh = review.check.dispatch(retry=True)
+        review.check.publish(CheckReport(status="running"), fresh)
+        review.check.publish(CheckReport(status="partial", note="Новый отчёт"), fresh)
+        page.evaluate("window.dispatchEvent(new PageTransitionEvent('pageshow', {persisted:true}))")
+        expected = "Проверено частично"
+    else:
+        review.submit(Submission(outcome="done"))
+        expect(page.locator("#session-mode")).to_have_text("Закрыто")
+        expected = "Прервана"
+    expect(status).to_contain_text(expected)
     route, stale = held.pop()
     assert stale.json()["status"] == "running"
     # Check the status only after the async poll has consumed the stale JSON.
@@ -399,7 +411,7 @@ def test_other_tab_receives_the_final_check_even_with_a_delayed_poll(live_review
     }""")
     route.fulfill(response=stale)
     expect(page.locator("body")).to_have_attribute("data-consumed", "running")
-    expect(status).to_contain_text("Прервана")
+    assert expected in status.inner_text()
 
 
 def test_legacy_snapshot_without_file_modes_requires_partial_coverage(repo, spec):

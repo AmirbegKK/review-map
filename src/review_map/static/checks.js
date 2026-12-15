@@ -62,7 +62,7 @@ function showReport(body, report) {
 function watchReviewCheck(initial, live) {
   if (!initial) return;
   const panel = $("review-check"), summary = $("check-status"), body = $("check-body");
-  let state, timer, active = live && !map.finished;
+  let state, timer, generation = 0;
   function updateSummary(requested) {
     const {status, findings, total_files} = state;
     const top = findings[0]?.priority;
@@ -92,27 +92,33 @@ function watchReviewCheck(initial, live) {
   }
   panel.hidden = false;
   display(initial);
-  if (!active) return;
+  if (!live || map.finished) return;
+  function stop() {
+    // A request sent before pagehide can resolve after the page is restored.
+    generation++;
+    clearTimeout(timer);
+  }
   async function poll() {
+    const started = generation;
     try {
       // A retry can finish between two polls, even with exactly the same status.
       const report = await request(`check?known=${state.attempt || 1}:${state.status}`);
-      if (!active) return;
+      if (started !== generation) return;
       if (report.unchanged) updateSummary(report.requested);
       else display(report);
     } catch {
-      if (active) summary.textContent = "Нет связи с сервером";
+      if (started !== generation) return;
+      summary.textContent = "Нет связи с сервером";
     }
-    if (active && !map.finished) timer = setTimeout(poll, 2000);
+    if (!map.finished) timer = setTimeout(poll, 2000);
   }
   timer = setTimeout(poll, 2000);
-  window.addEventListener("pagehide", () => { active = false; clearTimeout(timer); });
+  window.addEventListener("pagehide", stop);
   window.addEventListener("pageshow", (event) => {
-    if (event.persisted && !map.finished) { active = true; poll(); }
+    if (event.persisted && !map.finished) poll();
   });
   return (final) => {
-    active = false;
-    clearTimeout(timer);
+    stop();
     if (final) display(final);
   };
 }
