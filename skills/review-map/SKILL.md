@@ -194,8 +194,9 @@ For **changed code**, start at section 1 with a new comparison.
 
 Keep the independent report separate from the reader's requests. Lead with P1
 (merge blockers), then P2 and P3; explain consequences in the reader's language
-and cite `anchor` (path, old/new, lines). For context use `read_review_source`
-on the original snapshot. State coverage and gaps: patch receipts confirm delivery,
+and cite `anchor` (path, old/new, lines). Use the supplied `excerpt` when present,
+or `read_review_source` on the original snapshot. Extra unchanged files outside the
+map require the original Git objects. State coverage and gaps: receipts confirm delivery,
 point checks are the reviewer's assessment. Never imply tests ran. Do not equate
 an empty partial, failed, interrupted or missing report with a clean review.
 Label `previous` as a prior attempt. On pause or cancellation respect the reader's
