@@ -2,9 +2,11 @@
 
 Inspect all changed files, including untracked additions and deletions. In local
 mode, `$DIR/sources/index.json` maps repository paths to numbered `old`/`new`
-copies in that directory. Read those copies, not current working files. For an
-unchanged file use `git show 'COMMIT:path'` at the repo root, substituting the
-exact base for old lines and the exact target (base for worktree) for new lines.
+copies in that directory. Read those copies, not current working files. Compare
+`old_mode` and `new_mode` too: 100755 is executable, 100644 is not. For an
+unchanged file use `git --no-replace-objects show 'COMMIT:path'` at the repo root,
+substituting the exact base for old lines and the exact target (base for worktree)
+for new lines.
 In live mode use `read_review_source` for both changed and unchanged files.
 Count blank lines. Anchor the original repository path, never a numbered copy.
 

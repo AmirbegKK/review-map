@@ -7,7 +7,8 @@ import subprocess
 
 
 def git(*args: str) -> str:
-    return os.fsdecode(subprocess.check_output(["git", *args])).removesuffix("\n")
+    output = subprocess.check_output(["git", "--no-replace-objects", *args])
+    return os.fsdecode(output).removesuffix("\n")
 
 
 def commit(ref: str) -> str:
@@ -93,4 +94,4 @@ if __name__ == "__main__":
     try:
         main()
     except subprocess.CalledProcessError as exc:
-        raise SystemExit(f"Cannot resolve comparison: git {exc.cmd[1]} failed.") from exc
+        raise SystemExit(f"Cannot resolve comparison: git {exc.cmd[2]} failed.") from exc
