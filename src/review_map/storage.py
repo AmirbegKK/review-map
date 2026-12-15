@@ -171,13 +171,15 @@ class History:
                 id=rid,
                 live=live,
             )
-            review.discussion.restore(
-                json.loads(row["messages"]),
-                json.loads(row["reader"]),
-                json.loads(row["result"]) if row["result"] else None,
-            )
             if row["report"]:
                 review.check.restore(json.loads(row["report"]))
+            result = json.loads(row["result"]) if row["result"] else None
+            # Older archives stored the report separately from the terminal receipt.
+            if result is not None and "check" not in result:
+                result["check"] = review.check.read(author=True)
+            review.discussion.restore(
+                json.loads(row["messages"]), json.loads(row["reader"]), result
+            )
             review.journal = journal
             return review
         except (KeyError, TypeError, zlib.error, ValueError) as exc:

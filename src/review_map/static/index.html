@@ -86,7 +86,10 @@
   </main>
   <dialog id="diff-dialog" aria-labelledby="dialog-title" closedby="any">
     <div class="dialog-header">
-      <div><span class="overline">Изменения файла</span><h2 id="dialog-title"></h2></div>
+      <div>
+        <span class="overline">Изменения файла</span><h2 id="dialog-title"></h2>
+        <span id="dialog-mode" hidden></span>
+      </div>
       <button id="close-diff" type="button">Закрыть</button>
     </div>
     <div class="patch-modes" role="group" aria-label="Объём патча">

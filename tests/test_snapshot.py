@@ -161,3 +161,25 @@ def test_timeout_does_not_consume_feedback_and_retry_is_idempotent(repo, spec):
     assert first["comments"][0]["anchor"]["start_line"] == 131
     with pytest.raises(ReviewError, match="already submitted"):
         view.submit(Submission(outcome="cancelled"))
+
+
+def test_executable_bit_is_bound_even_when_changed_paths_and_text_stay_the_same(repo, spec):
+    git_at(repo, "config", "core.fileMode", "true")
+    git = Git(repo)
+    original = Snapshot.capture(git, "HEAD")
+    saved = Review(original, spec, expected_sha256=original.ref.sha256).spec
+    for path in ("logic.py", "test_retry.py"):
+        (repo / path).chmod(0o755)
+        changed = Snapshot.capture(git, "HEAD")
+        assert changed.changes.keys() == original.changes.keys()
+        assert changed.source(path, "new").text == original.source(path, "new").text
+        assert "mode 100755" in changed.changes[path].diff(path)
+        with pytest.raises(ReviewError, match="Карта устарела"):
+            Review(changed, saved)
+        (repo / path).chmod(0o644)
+
+    git_at(repo, "config", "core.fileMode", "false")
+    git_at(repo, "update-index", "--chmod=+x", "logic.py")
+    staged = Snapshot.capture(git, "HEAD")
+    assert "new mode 100755" in staged.changes["logic.py"].diff("logic.py")
+    assert "400, 403" in staged.source("logic.py", "new").text

@@ -344,6 +344,17 @@ async function showDiff(path, focus) {
       });
     }
     $("dialog-title").textContent = path;
+    const change = map.snapshot.changes.find((item) => item.path === path);
+    const mode = $("dialog-mode");
+    mode.hidden = true;
+    if (change?.old_mode && change.new_mode && change.old_mode !== change.new_mode) {
+      const label = change.new_mode === "100755" ? "Добавлено право на запуск" : "Снято право на запуск";
+      mode.textContent = `${label} · ${change.old_mode} → ${change.new_mode}`;
+      mode.hidden = false;
+    } else if (change?.status !== "modified" && [change?.old_mode, change?.new_mode].includes("100755")) {
+      mode.textContent = "Исполняемый файл · 100755";
+      mode.hidden = false;
+    }
     $("dialog-code").dataset.notePath = path;
     $("dialog-code").dataset.point = map.points[current.pid].focus.path === path ? current.pid : "";
     $("raw-patch").open = false;
@@ -909,7 +920,11 @@ async function init() {
     }
     if (map.discussion && typeof LineNotes !== "undefined") {
       if (!map.finished) journal = new ReaderJournal(map.id, map.discussion.reader);
-      notes = new LineNotes(map.discussion, () => { feedbackState(); journal?.change(); }, () => journal.flush());
+      notes = new LineNotes(map.discussion, (update) => {
+        feedbackState();
+        if (update?.finished) finishCheck?.(update.check);
+        journal?.change();
+      }, () => journal.flush());
     }
     $("map-title").textContent = map.title;
     document.title = `${map.title} · Review Map`;

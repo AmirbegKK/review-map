@@ -313,12 +313,16 @@ class Review:
             self.points[point.id] = ResolvedPoint(
                 point, lines, change.status if change else "unchanged", comparison, symbol_notes
             )
-        if context:
+        # A lookup by snapshot ID can include the context of other open maps.
+        if context or self.snapshot.context:
             self.snapshot = replace(self.snapshot, context=context)
 
     def _overview(self) -> dict:
         # For changed files with some mapped lines we don't claim that the entire file was reviewed.
         anchored = {point.point.focus.path for point in self.points.values()}
+        snapshot = self.snapshot.summary()
+        for item in snapshot["changes"]:
+            item["has_points"] = item["path"] in anchored
         return {
             "id": self.id,
             "version": self.spec.version,
@@ -326,13 +330,7 @@ class Review:
             "title": self.spec.title,
             "summary": self.spec.summary.model_dump() if self.spec.summary else None,
             "route": self.spec.route,
-            "snapshot": {
-                **self.snapshot.summary(),
-                "changes": [
-                    {"path": path, "status": change.status, "has_points": path in anchored}
-                    for path, change in self.snapshot.changes.items()
-                ],
-            },
+            "snapshot": snapshot,
         }
 
     def check_input(self) -> dict:
@@ -351,15 +349,12 @@ class Review:
         }
 
     def as_dict(self) -> dict:
+        discussion = self.discussion.read(with_reader=True)
         return {
             **self.reading_material(),
-            "discussion": {
-                **self.discussion.read(with_reader=True),
-                "live": self.live,
-                "limit": MAX_COMMENTS,
-            },
+            "discussion": {**discussion, "live": self.live, "limit": MAX_COMMENTS},
             "check": self.check.read(),
-            "finished": self.result.done(),
+            "finished": discussion["finished"],
             "saved": self.journal is not None,
             "resumed": self.snapshot.resumed,
         }
@@ -520,14 +515,13 @@ class Store:
 
     def snapshot(self, sid: str) -> Snapshot:
         with self.lock:
-            item = self.snapshots.get(sid)
-            if item:
-                return item
             matches = [r.snapshot for r in self.reviews.values() if r.snapshot.id == sid]
+            if prepared := self.snapshots.get(sid):
+                matches.insert(0, prepared)
         if not matches:
             raise ReviewError("Unknown snapshot. Prepare a new snapshot before opening a map.")
-        # Two maps of one capture can cite different unchanged files.
-        if len(matches) == 1 or not matches[0].resumed:
+        # Prefer saved sources over a new Git lookup, even while the capture is cached.
+        if len(matches) == 1:
             return matches[0]
         context = {path: src for s in matches for path, src in s.context.items()}
         return replace(matches[0], context=context)

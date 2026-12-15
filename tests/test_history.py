@@ -134,7 +134,7 @@ def test_acknowledgement_and_edited_draft_survive_restart(repo, spec):
     archived.release()
 
 
-def test_maps_from_one_capture_keep_their_own_context(repo, trial_spec):
+def test_maps_from_one_capture_keep_their_own_context(repo, trial_spec, tmp_path_factory):
     history = History()
     store = Store(history)
     snapshot = Snapshot.capture(Git(repo), "HEAD")
@@ -146,6 +146,14 @@ def test_maps_from_one_capture_keep_their_own_context(repo, trial_spec):
     second.points.pop(1)
     a = store.open(snapshot.id, first)
     b = store.open(snapshot.id, second)
+    repo.rename(tmp_path_factory.mktemp("removed") / "checkout")
+    assert store.snapshot(snapshot.id).source("helper.py", "new").text
+    assert store.snapshot(snapshot.id).source("access.py", "new").text
+    # Opening a third map must not persist the union in that map's own archive.
+    third = second.model_copy(deep=True)
+    third.points[0].symbol_notes = []
+    c = store.open(snapshot.id, third)
+    assert not c.snapshot.context
     store.close()
     resumed = Store(history)
     resumed.resume(a.id)
@@ -485,6 +493,8 @@ def test_resumed_worker_uses_original_git_for_unmapped_callers_and_keeps_citatio
     store.close()
     caller.write_text("changed after capture\n")
     git_at(repo, "commit", "-qm", "Change caller", "--", caller.name)
+    git_at(repo, "replace", review.snapshot.base, "HEAD")
+    assert git_at(repo, "show", f"{review.snapshot.base}:{caller.name}") == "changed after capture"
     caller.write_text("unstaged edit\n")
     anchor = {"path": caller.name, "side": "new", "start_line": 1, "end_line": 1}
 
@@ -518,3 +528,59 @@ def test_resumed_worker_uses_original_git_for_unmapped_callers_and_keeps_citatio
     result = offline.submit(Submission(outcome="done"))
     assert result["check"]["findings"][0]["excerpt"] == [original]
     offline.release()
+
+
+def test_old_terminal_receipt_allows_only_the_original_submission(repo, spec):
+    store, review = saved_review(repo, spec)
+    key = review.check.dispatch()
+    review.check.publish(CheckReport(status="failed", note="Нет связи"), key)
+    result = review.submit(Submission(outcome="done"))
+    store.close()
+    with store.history.connect() as db:
+        db.execute(
+            "UPDATE reviews SET result=json_remove(result, '$.check') WHERE id=?", (review.id,)
+        )
+    restored = store.history.resume(review.id)
+    assert restored.submit(Submission(outcome="done")) == result
+    with pytest.raises(ReviewError, match="already submitted"):
+        restored.submit(Submission(outcome="cancelled"))
+    restored.release()
+
+
+def test_mode_only_change_reaches_worker_and_browser_after_resume(repo, spec, browser_page):
+    expect = pytest.importorskip("playwright.sync_api").expect
+    git_at(repo, "config", "core.fileMode", "true")
+    script = repo / "run.sh"
+    script.write_text("#!/bin/sh\nexit 0\n")
+    script.chmod(0o755)
+    git_at(repo, "add", script.name)
+    git_at(repo, "commit", "-qm", "Add executable", "--", script.name)
+    script.chmod(0o644)
+    store, original = saved_review(repo, spec)
+    store.close()
+    git_at(repo, "commit", "-qm", "Remove execute permission", "--", script.name)
+    committed = Snapshot.capture(Git(repo), "HEAD^", "HEAD")
+    script.chmod(0o755)
+    frozen = "old mode 100755\nnew mode 100644\n"
+    assert committed.changes[script.name].diff(script.name) == frozen
+
+    store = Store(History())
+    review = store.resume(original.id, live=True)
+    web = LocalWeb(store)
+    web.start()
+    try:
+        job = web.check_job(review)
+        worker(job, "report", {"status": "running"})
+        assert worker(job, "diff", path=script.name)["diff"] == frozen
+        worker(job, "report", {"status": "complete", **collect(job)})
+        page = browser_page
+        page.goto(web.url(review.id))
+        page.locator("#inventory > summary").click()
+        page.locator("#files").get_by_role("button", name=script.name, exact=False).click()
+        expect(page.locator("#dialog-mode")).to_have_text("Снято право на запуск · 100755 → 100644")
+        page.locator("#patch-full").click()
+        expect(page.locator("#dialog-code")).to_contain_text("#!/bin/sh")
+        expect(page.locator("#dialog-mode")).to_be_visible()
+    finally:
+        web.close()
+        store.close()

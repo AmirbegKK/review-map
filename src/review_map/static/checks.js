@@ -16,6 +16,7 @@ function showCoverage(body, coverage) {
   if (!c.map_received) gaps.append(element("p", "Получение карты не подтверждено."));
   if (c.omitted_paths) gaps.append(element("p", `Пропущено при создании снимка: ${c.omitted_paths}`));
   for (const [label, items] of [["Нет подтверждения", c.missing_files], ["Недоступен текст", c.unreadable_files],
+    ["В архиве нет данных о правах на запуск", c.missing_modes || []],
     ["Точки без проверки", c.unchecked_points.map((id) => map.points[id].title)]]) {
     if (items.length) gaps.append(element("p", `${label}: ${items.join(", ")}`));
   }

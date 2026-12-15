@@ -116,9 +116,10 @@ class LineNotes {
     while (!this.finished && !signal.aborted) {
       try {
         const update = await request(`discussion?after=${this.cursor}&wait=1`, {signal});
+        if (signal.aborted || this.finished) return;
         this.cursor = update.cursor;
         this.finished = update.finished;
-        if (this.ingest(update.messages) || this.finished) this.refresh();
+        if (this.ingest(update.messages) || this.finished) this.refresh(update);
         delay = 600;
       } catch {
         if (signal.aborted || this.finished) return;
@@ -295,9 +296,9 @@ class LineNotes {
     offer.line.after(action);
   }
 
-  refresh() {
+  refresh(update) {
     for (const root of document.querySelectorAll("[data-note-path]")) this.paint(root);
-    this.changed();
+    this.changed(update);
   }
 
   paint(root) {

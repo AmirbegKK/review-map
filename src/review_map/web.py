@@ -128,6 +128,8 @@ class Handler(BaseHTTPRequestHandler):
         elif self.command == "GET" and endpoint == "source":
             anchor = Anchor.model_validate({k: v[0] for k, v in query.items()})
             lines = excerpt(review.snapshot, anchor, limit=200)
+            # A Git lookup can outlive the attempt, just like collecting a map or patch.
+            review.check.authorize(key, reading=True)
             self.json(200, {"start": anchor.start_line, "lines": lines})
         else:
             self.json(404, {"error": "Unknown worker endpoint."})
@@ -184,12 +186,12 @@ class Handler(BaseHTTPRequestHandler):
                 elif endpoint == "api/diff":
                     self.json(200, review.diff(query["path"][0], full=query.get("full") == ["1"]))
                 elif endpoint == "api/discussion":
-                    self.json(
-                        200,
-                        review.discussion.read(
-                            int(query.get("after", ["0"])[0]), query.get("wait") == ["1"]
-                        ),
+                    update = review.discussion.read(
+                        int(query.get("after", ["0"])[0]), query.get("wait") == ["1"]
                     )
+                    if update["finished"]:
+                        update["check"] = review.check.read()
+                    self.json(200, update)
                 else:
                     self.json(404, {"error": "Unknown endpoint."})
             elif endpoint in {"api/submit", "api/messages", "api/reader", "api/close"}:

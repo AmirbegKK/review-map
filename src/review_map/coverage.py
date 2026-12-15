@@ -43,6 +43,7 @@ class Coverage:
             for path, change in snapshot.changes.items()
             if any(s and s.text is None for s in (change.before, change.after))
         }
+        self._missing_modes = [p for p, change in snapshot.changes.items() if change.missing_mode]
         # None is the authored map. Tokens stay in memory and expire with this attempt.
         self._issued: dict[str | None, str] = {}
 
@@ -71,8 +72,8 @@ class Coverage:
             raise ReviewError("Include the map receipt before declaring checked points.")
         missing = self._files - received - self._unreadable
         unchecked = self._points - points
-        if complete and (self._omitted or self._unreadable):
-            raise ReviewError("Unreadable or omitted files require a partial report.")
+        if complete and (self._omitted or self._unreadable or self._missing_modes):
+            raise ReviewError("Missing files, text or file modes require a partial report.")
         if complete and (None not in received or missing or unchecked):
             raise ReviewError(
                 f"Missing coverage: map={None not in received}, patches={len(missing)}, "
@@ -84,6 +85,7 @@ class Coverage:
             "total_files": len(self._files),
             "missing_files": sorted(missing),
             "unreadable_files": sorted(self._unreadable),
+            "missing_modes": self._missing_modes,
             "omitted_paths": self._omitted,
             "points": len(points),
             "total_points": len(self._points),

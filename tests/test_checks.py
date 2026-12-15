@@ -1,7 +1,9 @@
 import asyncio
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from threading import Event
 from urllib.error import HTTPError
 
 import pytest
@@ -191,6 +193,7 @@ def test_partial_report_names_gaps_and_deduplicates_declarations(repo, trial_spe
         "total_files": 4,
         "missing_files": ["obsolete.py", "test_retry.py"],
         "unreadable_files": ["binary"],
+        "missing_modes": [],
         "omitted_paths": 1,
         "points": 1,
         "total_points": 3,
@@ -324,3 +327,81 @@ def test_retry_with_same_status_refreshes_gaps_and_keeps_old_evidence(live_revie
     expect(panel.locator("pre")).to_contain_text("LEGACY")
     panel.get_by_role("button", name="К патчу").click()
     expect(page.locator("#dialog-title")).to_have_text("obsolete.py")
+
+
+@pytest.mark.parametrize("retry", [True, False])
+def test_slow_source_lookup_cannot_outlive_the_worker(live_review, monkeypatch, retry):
+    review, url = live_review
+    clock = 0
+    monkeypatch.setattr("review_map.checks.monotonic", lambda: clock)
+    key = review.check.dispatch()
+    review.check.publish(CheckReport(status="running"), key)
+    job = {"source_url": url.split("/r/")[0] + f"/w/{review.id}/source", "worker_key": key}
+    started, release = Event(), Event()
+    git = review.snapshot.git
+    original = git.tree_source
+
+    def delayed(commit, path):
+        started.set()
+        assert release.wait(4)
+        return original(commit, path)
+
+    monkeypatch.setattr(git, "tree_source", delayed)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(
+            worker, job, "source", path=".gitignore", side="new", start_line=1, end_line=1
+        )
+        try:
+            assert started.wait(3)
+            if retry:
+                clock = 1801
+                review.check.dispatch(retry=True)
+            else:
+                review.submit(Submission(outcome="done"))
+        finally:
+            release.set()
+        with pytest.raises(HTTPError) as denied:
+            pending.result()
+        assert denied.value.code == 403
+
+
+def test_other_tab_receives_the_final_check_even_with_a_delayed_poll(live_review, browser_page):
+    expect = pytest.importorskip("playwright.sync_api").expect
+    review, url = live_review
+    review.check.publish(CheckReport(status="running"), review.check.dispatch())
+    page = browser_page
+    held = []
+
+    def delay(route):
+        held.append((route, route.fetch()))
+        page.evaluate("document.body.dataset.held = 'yes'")
+
+    page.route("**/api/check?*", delay, times=1)
+    page.goto(url)
+    status = page.locator("#check-status")
+    expect(status).to_contain_text("В работе")
+    expect(page.locator("body")).to_have_attribute("data-held", "yes")
+    review.submit(Submission(outcome="done"))
+    expect(page.locator("#session-mode")).to_have_text("Закрыто")
+    expect(status).to_contain_text("Прервана")
+    route, stale = held.pop()
+    with page.expect_response("**/api/check?*"):
+        route.fulfill(response=stale)
+    expect(status).to_contain_text("Прервана")
+
+
+def test_legacy_snapshot_without_file_modes_requires_partial_coverage(repo, spec):
+    snapshot = Snapshot.capture(Git(repo), "HEAD")
+    change = snapshot.changes["logic.py"]
+    snapshot.changes["logic.py"] = replace(change, after=replace(change.after, mode=None))
+    review = Review(snapshot, spec)
+    assert "modes unavailable" in review.diff("logic.py")["diff"]
+    key = review.check.dispatch()
+    review.check.publish(CheckReport(status="running"), key)
+    receipts = [review.check.receipt(key)]
+    receipts.extend(review.check.receipt(key, path) for path in snapshot.changes)
+    report = CheckReport(status="complete", receipts=receipts, checked_points=list(review.points))
+    with pytest.raises(ReviewError, match="partial"):
+        review.check.publish(report, key)
+    partial = report.model_copy(update={"status": "partial", "note": "Старый снимок"})
+    assert review.check.publish(partial, key)["coverage"]["missing_modes"] == ["logic.py"]
