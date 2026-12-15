@@ -1,6 +1,6 @@
 """An independent reader's report about one frozen map. It is not a discussion message."""
 
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from secrets import token_urlsafe
 from threading import Lock
 from time import monotonic
@@ -37,11 +37,21 @@ def excerpt(snapshot: Snapshot, anchor: Anchor, limit: int) -> list[str]:
 
 
 class ReviewCheck:
-    def __init__(self) -> None:
+    def __init__(self, save: Callable[..., None]) -> None:
+        self.save = save
         self.worker_key = token_urlsafe(32)
         self._lock = Lock()
         self._started = 0.0
         self._report = {"status": "not_started", "findings": []}
+
+    def restore(self, report: dict) -> None:
+        if report["status"] == "running":
+            report = {
+                "status": "failed",
+                "note": "Сессия прервалась до получения отчёта.",
+                "findings": [],
+            }
+        self._report = report
 
     def read(self) -> dict:
         with self._lock:
@@ -77,6 +87,7 @@ class ReviewCheck:
                 return self._report
             if self._report["status"] not in {"running", "not_started"}:
                 raise ReviewError("This check already has a final report.")
+            self.save(report=payload)
             if report.status == "running":
                 self._started = monotonic()
             self._report = payload

@@ -13,13 +13,14 @@ from pydantic import ValidationError
 
 from .anchors import Anchor
 from .checks import CheckReport, excerpt
-from .review import LineMessage, Store, Submission
+from .review import Checkpoint, LineMessage, Store, Submission
 from .snapshot import ReviewError
 
 ASSETS = {
     "": ("index.html", "text/html"),
     "app.js": ("app.js", "text/javascript"),
     "annotations.js": ("annotations.js", "text/javascript"),
+    "reader.js": ("reader.js", "text/javascript"),
     "checks.js": ("checks.js", "text/javascript"),
     "style.css": ("style.css", "text/css"),
 }
@@ -42,7 +43,10 @@ class LocalWeb(ThreadingHTTPServer):
         self.thread.join()
 
     def url(self, rid: str) -> str:
-        return f"{self.origin}/r/{rid}/"
+        review = self.store.find(rid)
+        if review is None:
+            raise ReviewError("Unknown review.")
+        return f"{self.origin}/r/{review.access}/"
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -87,11 +91,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             url = urlsplit(self.path)
-            prefix, namespace, rid, endpoint = url.path.split("/", 3)
+            prefix, namespace, token, endpoint = url.path.split("/", 3)
         except ValueError:
             self.json(404, {"error": "Review not found; open it again from OpenCode."})
             return
-        review = self.server.store.find(rid) if prefix == "" and namespace == "r" else None
+        review = self.server.store.by_access(token) if prefix == "" and namespace == "r" else None
         if review is None:
             self.json(404, {"error": "Review not found; open it again from OpenCode."})
             return
@@ -138,12 +142,13 @@ class Handler(BaseHTTPRequestHandler):
                     )
                 else:
                     self.json(404, {"error": "Unknown endpoint."})
-            elif endpoint in {"api/submit", "api/messages", "api/check"}:
+            elif endpoint in {"api/submit", "api/messages", "api/check", "api/reader", "api/close"}:
                 if self.headers.get_content_type() != "application/json":
                     self.json(415, {"error": "Expected JSON."})
                     return
                 length = int(self.headers.get("Content-Length", "0"))
-                if not 1 <= length <= 512 * 1024:
+                limit = 2 * 1024 * 1024 if endpoint == "api/reader" else 512 * 1024
+                if not 1 <= length <= limit:
                     self.json(413, {"error": "Invalid submission size."})
                     return
                 body = self.rfile.read(length)
@@ -154,6 +159,13 @@ class Handler(BaseHTTPRequestHandler):
                     self.json(
                         200, {"message": review.post_message(LineMessage.model_validate_json(body))}
                     )
+                elif endpoint == "api/reader":
+                    self.json(200, review.checkpoint(Checkpoint.model_validate_json(body)))
+                elif endpoint == "api/close":
+                    if not review.result.done():
+                        raise ReviewError("Ревью ещё открыто.")
+                    self.json(200, {"closed": True})
+                    review.viewer_closed.set()
                 else:
                     self.json(200, review.submit(Submission.model_validate_json(body)))
             else:

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import re
 from concurrent.futures import Future
-from dataclasses import InitVar, dataclass, field
-from threading import Lock
-from typing import Annotated, Literal, Self
+from dataclasses import InitVar, dataclass, field, replace
+from pathlib import Path
+from threading import Event, Lock
+from typing import TYPE_CHECKING, Annotated, Literal, Self
 from uuid import uuid4
 
 from pydantic import Field, StringConstraints, model_validator
@@ -17,11 +18,15 @@ from .discussion import Discussion
 from .integrity import MapBinding, point_digest
 from .snapshot import ReviewError, Snapshot
 
+if TYPE_CHECKING:
+    from .storage import History, Journal
+
 PointID = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9_-]{1,48}$")]
 Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
 Note = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
 BriefText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=320)]
 SnapshotID = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{32}$")]
+DeclarationID = Annotated[str, StringConstraints(pattern=r"^symbol-note-[\w-]+-\d+$")]
 
 
 class Link(Input):
@@ -98,9 +103,55 @@ class LineMessage(CommentBody):
     point_id: PointID | None = None
 
 
+class Draft(LineMessage):
+    # Keep indentation and trailing newlines while the reviewer is still writing.
+    text: str = Field(min_length=1, max_length=2000, pattern=r"\S")
+    quote: str | None = Field(default=None, max_length=2400)
+    attempt: CommentBody | None = None
+
+
+class ScrollPosition(Input):
+    scroll: float
+    left: float
+
+
+class PatchPosition(ScrollPosition):
+    path: str = Field(max_length=1024)
+    full: bool
+    page: int = Field(ge=0)
+
+
+class CasePosition(ScrollPosition):
+    id: PointID
+
+
+class ReadingPosition(Input):
+    pid: PointID
+    decision: PointID | None = None
+    view: Literal["compare", "context", "file"]
+    side: Literal["old", "new"] | None = None
+    scroll: float
+    codeScroll: float
+    codeLeft: float
+    paneScroll: list[float] = Field(max_length=2)
+    summaryOpen: bool
+    cases: list[CasePosition] = Field(max_length=12)
+    declarations: list[DeclarationID] = Field(max_length=104)
+    editors: dict[str, SnapshotID] = Field(max_length=16)
+    patch: PatchPosition | None = None
+
+
+class Checkpoint(Input):
+    revision: int = Field(ge=1)
+    change_id: SnapshotID | None = None
+    drafts: list[Draft] = Field(max_length=40)
+    position: ReadingPosition | None = None
+
+
 class Submission(Input):
-    outcome: Literal["feedback", "done", "cancelled"]
+    outcome: Literal["feedback", "done", "cancelled", "paused"]
     comments: list[Comment] = Field(default_factory=list, max_length=40)
+    revision: int | None = None
 
 
 @dataclass(frozen=True)
@@ -130,8 +181,19 @@ class Review:
     points: dict[str, ResolvedPoint] = field(init=False)
     live: bool = field(default=False, kw_only=True)
     expected_sha256: InitVar[str | None] = field(default=None, kw_only=True)
-    discussion: Discussion = field(default_factory=Discussion, init=False)
-    check: ReviewCheck = field(default_factory=ReviewCheck, init=False)
+    discussion: Discussion = field(init=False)
+    check: ReviewCheck = field(init=False)
+    journal: Journal | None = field(default=None, init=False)
+    access: str = field(default_factory=lambda: uuid4().hex, init=False)
+    viewer_closed: Event = field(default_factory=Event, init=False)
+
+    def _save(self, **fields: object) -> None:
+        if self.journal:
+            self.journal.write(**fields)
+
+    def release(self) -> None:
+        if self.journal:
+            self.journal.close()
 
     @property
     def result(self) -> Future:
@@ -142,6 +204,8 @@ class Review:
         return "verified" if self.spec.binding else "unverified"
 
     def __post_init__(self, expected_sha256: str | None) -> None:
+        self.discussion = Discussion(self._save)
+        self.check = ReviewCheck(self._save)
         if expected_sha256 is not None and expected_sha256 != self.snapshot.ref.sha256:
             raise ReviewError("Снимок изменился после подготовки. Составьте карту заново.")
         saved = self.spec.binding
@@ -189,11 +253,15 @@ class Review:
 
         self.points = {}
         files: dict[tuple[str, str], list[str]] = {}
+        context = {}
 
         def lines_for(anchor: Anchor, label: str, max_lines: int) -> list[str]:
             key = (anchor.path, anchor.side)
             if key not in files:
-                files[key] = self.snapshot.source(*key).lines
+                source = self.snapshot.source(*key)
+                files[key] = source.lines
+                if anchor.path not in self.snapshot.changes:
+                    context[anchor.path] = source
             lines = files[key]
             start, end = anchor.start_line, anchor.end_line
             if not (1 <= start <= end <= len(lines) and end - start < max_lines):
@@ -233,6 +301,8 @@ class Review:
             self.points[point.id] = ResolvedPoint(
                 point, lines, change.status if change else "unchanged", comparison, symbol_notes
             )
+        if context:
+            self.snapshot = replace(self.snapshot, context=context)
 
     def reading_material(self) -> dict:
         # For changed files with some mapped lines we don't claim that the entire file was reviewed.
@@ -257,9 +327,11 @@ class Review:
     def as_dict(self) -> dict:
         return {
             **self.reading_material(),
-            "discussion": {**self.discussion.read(), "live": self.live},
+            "discussion": {**self.discussion.read(with_reader=True), "live": self.live},
             "check": self.check.read(),
             "finished": self.result.done(),
+            "saved": self.journal is not None,
+            "resumed": self.snapshot.git is None,
         }
 
     def detail(self, pid: str, view: str) -> dict:
@@ -285,7 +357,32 @@ class Review:
             return {"diff": "This file did not change in the snapshot."}
         return {"diff": change.diff(path, full=full)}
 
-    def post_message(self, message: LineMessage) -> dict:
+    def checkpoint(self, state: Checkpoint) -> dict:
+        if state.position:
+            pos = state.position
+            point = self.points.get(pos.pid)
+            if not point or (pos.view == "context" and not point.point.context_lines):
+                raise ReviewError("Неизвестная точка или режим чтения.")
+            if pos.decision is not None and pos.decision not in self.spec.route:
+                raise ReviewError("Неизвестное решение.")
+            tests = {
+                link.target
+                for link in point.point.links
+                if self.points[link.target].point.kind == "test"
+            }
+            if any(case.id not in tests for case in pos.cases):
+                raise ReviewError("Неизвестный сценарий.")
+            if pos.patch and pos.patch.path not in self.snapshot.changes:
+                raise ReviewError("Неизвестный файл патча.")
+        if len({d.id for d in state.drafts}) != len(state.drafts) or len(
+            {d.anchor.model_dump_json() for d in state.drafts}
+        ) != len(state.drafts):
+            raise ReviewError("Duplicate draft ID or anchor.")
+        for draft in state.drafts:
+            self._message_context(draft)
+        return self.discussion.checkpoint(state.model_dump(mode="json", exclude_none=True))
+
+    def _message_context(self, message: LineMessage) -> dict:
         anchor = message.anchor
         point = self.points.get(message.point_id) if message.point_id else None
         if message.point_id and (not point or point.point.focus.path != anchor.path):
@@ -333,8 +430,12 @@ class Review:
             selected[0] = selected[0][left:]
             quote = "\n".join(selected)
             context["selection"] = quote if len(quote) <= 2400 else quote[:2399] + "…"
-        body = message.model_dump()
-        body["anchor"] = anchor.model_dump(exclude_none=True)
+        return context
+
+    def post_message(self, message: LineMessage) -> dict:
+        context = self._message_context(message)
+        body = message.model_dump(mode="json")
+        body["anchor"] = message.anchor.model_dump(mode="json", exclude_none=True)
         return self.discussion.post(body, context)
 
     def submit(self, submission: Submission) -> dict:
@@ -361,7 +462,10 @@ class Review:
             "snapshot_id": self.snapshot.id,
             "comments": enriched,
         }
-        return self.discussion.finish(result)
+        result = self.discussion.finish(result, submission.revision)
+        if submission.outcome == "paused":
+            self.release()
+        return result
 
     async def wait(self, timeout_seconds: float, after: int | None = None) -> dict:
         return await self.discussion.wait(self.id, self.snapshot.id, timeout_seconds, after)
@@ -370,7 +474,8 @@ class Review:
 class Store:
     max_entries = 5
 
-    def __init__(self) -> None:
+    def __init__(self, history: History | None = None) -> None:
+        self.history = history
         self.snapshots: dict[str, Snapshot] = {}
         self.reviews: dict[str, Review] = {}
         self.lock = Lock()
@@ -384,27 +489,71 @@ class Store:
     def snapshot(self, sid: str) -> Snapshot:
         with self.lock:
             item = self.snapshots.get(sid)
-        if item is None:
+            if item:
+                return item
+            matches = [r.snapshot for r in self.reviews.values() if r.snapshot.id == sid]
+        if not matches:
             raise ReviewError("Unknown snapshot. Prepare a new snapshot before opening a map.")
-        return item
+        # Two maps of one capture can cite different unchanged files.
+        if len(matches) == 1 or matches[0].git:
+            return matches[0]
+        context = {path: src for s in matches for path, src in s.context.items()}
+        return replace(matches[0], context=context)
 
     def open(
         self, sid: str, spec: MapSpec, *, live: bool = False, expected_sha256: str | None = None
     ) -> Review:
-        item = Review(self.snapshot(sid), spec, live=live, expected_sha256=expected_sha256)
+        snapshot = self.snapshot(sid)
+        if snapshot.git is None:
+            raise ReviewError("Prepare a fresh snapshot to open a different map.")
+        item = Review(snapshot, spec, live=live, expected_sha256=expected_sha256)
         self.register(item)
         return item
 
     def register(self, item: Review) -> None:
         with self.lock:
-            if len(self.reviews) >= self.max_entries:
-                finished = next(
-                    (rid for rid, old in self.reviews.items() if old.result.done()), None
-                )
-                if finished is None:
-                    raise ReviewError("Too many open reviews; finish one in the browser first.")
-                del self.reviews[finished]
+            self._make_room()
+            if self.history:
+                item.journal = self.history.create(item)
             self.reviews[item.id] = item
+
+    def _make_room(self) -> None:
+        if len(self.reviews) >= self.max_entries:
+            finished = next((rid for rid, old in self.reviews.items() if old.result.done()), None)
+            if finished is None:
+                raise ReviewError(
+                    "Too many open reviews; finish or pause one in the browser first."
+                )
+            self.reviews.pop(finished).release()
+
+    def resume(self, rid: str, *, live: bool = False, repo: Path | None = None) -> Review:
+        if not self.history:
+            raise ReviewError("History is unavailable.")
+        with self.lock:
+            old = self.reviews.get(rid)
+            if old:
+                if not old.result.done() or old.result.result()["status"] != "paused":
+                    return old
+                old.release()
+                del self.reviews[rid]
+            self._make_room()
+            item = self.history.resume(rid, live=live, repo=repo)
+            self.reviews[rid] = item
+        return item
+
+    def close(self) -> None:
+        with self.lock:
+            for item in self.reviews.values():
+                item.release()
+
+    def by_access(self, token: str) -> Review | None:
+        with self.lock:
+            for item in self.reviews.values():
+                if item.access == token:
+                    if item.result.done() and item.result.result()["status"] == "paused":
+                        return None
+                    return item
+        return None
 
     def find(self, rid: str) -> Review | None:
         if not re.fullmatch(r"[a-f0-9]{32}", rid):

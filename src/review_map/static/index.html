@@ -6,6 +6,7 @@
   <title>Review Map</title>
   <link rel="stylesheet" href="style.css">
   <script src="annotations.js" defer></script>
+  <script src="reader.js" defer></script>
   <script src="checks.js" defer></script>
   <script src="app.js" defer></script>
 </head>
@@ -28,15 +29,20 @@
         </button>
       </div>
       <div class="finish">
+        <button id="save-state" type="button" class="quiet" hidden disabled></button>
         <button id="send-drafts" class="quiet" type="button" hidden>Отправить черновики</button>
         <button id="submit" class="primary" type="button" disabled>Завершить ревью</button>
         <details id="actions">
           <summary aria-label="Действия ревью" title="Действия ревью"><span aria-hidden="true">···</span></summary>
-          <button id="cancel" type="button" disabled>Отменить ревью</button>
+          <div class="action-menu">
+            <button id="pause" type="button" hidden>Продолжить позже</button>
+            <button id="cancel" type="button" disabled>Отменить ревью</button>
+          </div>
         </details>
       </div>
     </div>
   </header>
+  <div id="resumed" hidden>Сохранённое ревью · показан код на момент создания снимка.</div>
   <div id="unverified-map" role="note" hidden>Карта без привязки к версии. Код по этим номерам строк мог измениться.</div>
   <div id="notice" role="status" aria-live="polite">Открываем снимок…</div>
   <main id="layout" hidden>
@@ -62,6 +68,7 @@
         <details id="inventory" class="inventory">
           <summary>Снимок и файлы <span id="file-count" class="count"></span></summary>
           <p id="snapshot-caption" class="muted"></p>
+          <p id="review-id" class="muted" hidden></p>
           <p id="tree-key" class="muted" hidden>В файле есть фрагмент карты</p>
           <ul id="files" aria-label="Изменённые файлы"></ul>
           <p id="omitted-files" class="muted" hidden></p>

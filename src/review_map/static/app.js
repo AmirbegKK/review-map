@@ -10,6 +10,8 @@ const saved = new Map();
 let map;
 let current;
 let notes;
+let journal;
+let archived = false;
 let nextEntry = 1;
 let busy = false;
 let viewRequest = 0;
@@ -51,7 +53,7 @@ function notice(text) {
 async function request(path, options) {
   const response = await fetch(`api/${path}`, options);
   const data = await response.json();
-  if (!response.ok) throw new Error(data.error || "Запрос не выполнен.");
+  if (!response.ok) throw Object.assign(new Error(data.error || "Запрос не выполнен."), {status: response.status});
   return data;
 }
 
@@ -62,10 +64,14 @@ function feedbackState() {
   $("send-drafts").hidden = !count || map.finished;
   $("send-drafts").disabled = disabled;
   $("send-drafts").textContent = `Отправить черновики · ${count}`;
-  $("submit").textContent = map.finished ? "Ревью закрыто" : "Завершить ревью";
-  $("submit").disabled = disabled || count > 0;
+  $("submit").textContent = archived ? "Закрыть просмотр" : map.finished ? "Ревью закрыто" : "Завершить ревью";
+  $("submit").disabled = archived ? busy : disabled || count > 0;
   $("submit").title = count ? "Сначала отправь или удали черновики" : "";
   $("cancel").disabled = disabled;
+  $("actions").hidden = map.finished;
+  $("pause").hidden = !map.saved;
+  $("pause").disabled = disabled;
+  $("save-state").hidden = !map.saved || map.finished;
   $("session-mode").hidden = false;
   $("session-mode").dataset.mode = map.finished ? "closed" : notes?.live ? "live" : "local";
   $("session-mode").textContent = map.finished ? "Закрыто" : notes?.live ? "С агентом" : "Локальные заметки";
@@ -192,6 +198,7 @@ function comparison(point) {
       const rows = data[s].filter((r) => r.n);
       range.textContent = `стр. ${rows[0].n}–${rows.at(-1).n}`;
       for (const choice of picker.querySelectorAll("button")) choice.setAttribute("aria-pressed", String(choice.dataset.side === s));
+      if (root.isConnected) journal?.change();
     };
     for (const s of sides) {
       const choice = button(s === "old" ? "Было" : "Стало", () => choose(s));
@@ -307,6 +314,7 @@ async function setPatchMode(full) {
     $("raw-code").textContent = full ? file.fullText : file.text;
     drawFilePage();
     box.scrollTop = file.scroll[full ? "full" : "hunks"];
+    journal?.change();
     return file;
   } catch (error) {
     if (ticket === diffRequest) notice(error.message);
@@ -338,6 +346,7 @@ async function showDiff(path, focus) {
     $("raw-code").textContent = data.diff;
     drawFilePage();
     if (!$("diff-dialog").open) $("diff-dialog").showModal();
+    journal?.change();
     return fileDiff;
   } catch (error) {
     if (ticket === diffRequest) notice(error.message);
@@ -369,6 +378,7 @@ async function setView(pid, view) {
     const focusLine = code.querySelector("[data-focus-start]");
     if (focusLine) code.scrollTop += focusLine.getBoundingClientRect().top - code.getBoundingClientRect().top - 5;
     for (const tab of $("view-tabs").children) tab.setAttribute("aria-pressed", String(tab.dataset.view === view));
+    journal?.change();
   } catch (error) {
     notice(error.message);
   }
@@ -731,20 +741,23 @@ function render(focusPoint) {
   if (focusPoint) heading.focus({preventScroll: true});
 }
 
-function freeze() {
-  if (!current) return;
+function captureView() {
   const cases = [...$("point").querySelectorAll(".test-case")].map((el) => {
     const scope = `test-code-${el.dataset.test}`;
     return {id: el.dataset.test, open: el.open, selection: notes?.active.get(scope),
       scroll: $(scope)?.scrollTop || 0, left: $(scope)?.scrollLeft || 0};
   });
-  saved.set(current.key, {
+  return {
     view: current.view, side: current.side, scroll: window.scrollY, summaryOpen: $("toggle-summary").getAttribute("aria-expanded") === "true",
     selection: notes?.active.get("source"), cases,
     declarations: [...$("point").querySelectorAll(".symbol-note[open]")].map((el) => el.id),
     codeScroll: $("source")?.scrollTop || 0, codeLeft: $("source")?.scrollLeft || 0,
     paneScroll: [...$("source").querySelectorAll(".version")].map((pane) => pane.scrollLeft),
-  });
+  };
+}
+
+function freeze() {
+  if (current) saved.set(current.key, captureView());
 }
 
 function restore(state, initial = false) {
@@ -778,6 +791,7 @@ function restore(state, initial = false) {
     const el = $(`case-${state.test}`);
     if (el) { el.open = true; mountTest(el); el.scrollIntoView({block: "nearest"}); }
   }
+  journal?.change();
 }
 
 function decisionFor(pid, preferred) {
@@ -822,26 +836,40 @@ function go(pid, force = false) {
 }
 
 async function submit(outcome) {
+  if (busy) return;
   if (outcome === "cancelled" && notes?.unsent.length && !window.confirm("Отменить ревью и удалить неотправленные черновики?")) return;
   busy = true;
   feedbackState();
   try {
+    if (archived) {
+      await request("close", {method: "POST", headers: {"Content-Type": "application/json"}, body: "{}"});
+      notice("Просмотр закрыт. Вкладку можно закрыть.");
+      archived = false;
+      return;
+    }
     if (outcome === "drafts") {
       await notes.sendBatch();
       notice("Групповая отправка завершена. Ревью остаётся открытым.");
       return;
     }
+    if (notes) {
+      notes.finishing = true;
+      notes.refresh();
+      await journal.flush();
+    }
     await request("submit", {
       method: "POST", headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({outcome, comments: []}),
+      body: JSON.stringify({outcome, comments: [], revision: journal?.revision}),
     });
     map.finished = true;
     if (notes) { notes.finished = true; notes.drafts.clear(); notes.refresh(); }
-    notice(outcome === "cancelled" ? "Ревью отменено." : "Ревью завершено.");
+    notice(outcome === "paused" ? `Ревью сохранено. Попросите агента: «Продолжи ревью ${map.id}».`
+      : outcome === "cancelled" ? "Ревью отменено." : "Ревью завершено.");
   } catch (error) {
     notice(error.message);
   } finally {
     busy = false;
+    if (notes?.finishing) { notes.finishing = false; notes.refresh(); }
     feedbackState();
   }
 }
@@ -851,7 +879,16 @@ async function init() {
     map = await request("map");
     const verified = map.binding_status === "verified";
     $("unverified-map").hidden = verified;
-    if (map.discussion && typeof LineNotes !== "undefined") notes = new LineNotes(map.discussion, feedbackState);
+    archived = map.resumed && map.finished && !map.discussion?.live;
+    $("resumed").hidden = !map.resumed;
+    if (map.saved) {
+      $("review-id").hidden = false;
+      $("review-id").textContent = `ID: ${map.id}`;
+    }
+    if (map.discussion && typeof LineNotes !== "undefined") {
+      if (!map.finished) journal = new ReaderJournal(map.id, map.discussion.reader);
+      notes = new LineNotes(map.discussion, () => { feedbackState(); journal?.change(); }, () => journal.flush());
+    }
     $("map-title").textContent = map.title;
     document.title = `${map.title} · Review Map`;
     if (map.summary) {
@@ -887,7 +924,14 @@ async function init() {
     $("layout").hidden = false;
     $("atlas-toggle").hidden = false;
     history.scrollRestoration = "manual";
-    followFragment(true);
+    await restoreReading(map.discussion?.reader?.position);
+    if (journal) {
+      journal.start(map.discussion.reader.position);
+      document.addEventListener("scroll", () => journal.change(180), true);
+      window.addEventListener("scroll", () => journal.change(180));
+      document.addEventListener("toggle", () => journal.change(80), true);
+      window.addEventListener("pagehide", () => journal.change());
+    }
     watchReviewCheck(map.check, map.discussion?.live);
     if (notes) notes.watch();
     else notice("Карта открыта старым сервером. Открой новое ревью, чтобы комментировать строки.");
@@ -916,9 +960,13 @@ $("atlas-toggle").addEventListener("click", () => {
 $("inventory").addEventListener("toggle", () => {
   if ($("inventory").open) $("inventory").scrollIntoView({block: "nearest", inline: "nearest"});
 });
-$("toggle-summary").addEventListener("click", () => setSummary($("toggle-summary").getAttribute("aria-expanded") !== "true"));
+$("toggle-summary").addEventListener("click", () => {
+  setSummary($("toggle-summary").getAttribute("aria-expanded") !== "true");
+  journal?.change();
+});
 $("submit").addEventListener("click", () => submit("done"));
 $("send-drafts").addEventListener("click", () => submit("drafts"));
+$("pause").addEventListener("click", () => { $("actions").open = false; submit("paused"); });
 $("cancel").addEventListener("click", () => { $("actions").open = false; submit("cancelled"); });
 document.addEventListener("click", (event) => { if (!$("actions").contains(event.target)) $("actions").open = false; });
 document.addEventListener("keydown", (event) => {
@@ -926,7 +974,7 @@ document.addEventListener("keydown", (event) => {
 });
 const diffDialog = $("diff-dialog");
 $("close-diff").addEventListener("click", () => diffDialog.close());
-diffDialog.addEventListener("close", () => { diffRequest++; });
+diffDialog.addEventListener("close", () => { diffRequest++; journal?.change(); });
 if (!("closedBy" in diffDialog)) {
   // Browsers without closedby="any" deliver backdrop clicks to the dialog itself.
   const onBackdrop = (event) => {
@@ -943,6 +991,6 @@ if (!("closedBy" in diffDialog)) {
 }
 $("patch-hunks").addEventListener("click", () => setPatchMode(false));
 $("patch-full").addEventListener("click", () => setPatchMode(true));
-$("prev-page").addEventListener("click", () => { fileDiff.page--; drawFilePage(); });
-$("next-page").addEventListener("click", () => { fileDiff.page++; drawFilePage(); });
+$("prev-page").addEventListener("click", () => { fileDiff.page--; drawFilePage(); journal?.change(); });
+$("next-page").addEventListener("click", () => { fileDiff.page++; drawFilePage(); journal?.change(); });
 init();

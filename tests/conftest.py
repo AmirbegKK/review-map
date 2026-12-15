@@ -9,6 +9,11 @@ from review_map.snapshot import Git, Snapshot
 from review_map.web import LocalWeb
 
 
+@pytest.fixture(autouse=True)
+def private_history(monkeypatch, tmp_path_factory):
+    monkeypatch.setenv("REVIEW_MAP_HOME", str(tmp_path_factory.mktemp("history")))
+
+
 def git_at(repo: Path, *args: str) -> str:
     return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
 
