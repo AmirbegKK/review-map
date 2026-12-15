@@ -71,4 +71,5 @@ The engine adds `version` and `binding` after validation.
   1–50 lines, even in unchanged files. Omit the declaration for an external symbol.
   Do not anchor binary, non-UTF-8 or oversized files (over 512 KiB), symlinks or
   submodules. If the comparison exceeds 300 paths or 8 MiB of text, narrow the
-  range with the reader.
+  range with the reader. Unchanged files cited in the map have a separate 8 MiB
+  budget; each unique file counts once at its full size.
