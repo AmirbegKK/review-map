@@ -76,18 +76,20 @@ class Change:
         return LineComparison(old, new)
 
     def diff(self, path: str, *, full: bool = False) -> str:
-        if self.comparison is None:
-            reasons = {s.unavailable for s in (self.before, self.after) if s and s.unavailable}
-            return f"Text diff unavailable: {', '.join(sorted(reasons))}."
         header = ""
+        old = self.before.mode if self.before else None
+        new = self.after.mode if self.after else None
         if self.missing_mode:
             header = "File modes unavailable in this archive.\n"
-        elif self.before and self.after and self.before.mode != self.after.mode:
-            header = f"old mode {self.before.mode}\nnew mode {self.after.mode}\n"
-        elif not self.before and self.after and self.after.mode == "100755":
-            header = "new file mode 100755\n"
-        elif not self.after and self.before and self.before.mode == "100755":
-            header = "deleted file mode 100755\n"
+        elif old and new and old != new:
+            header = f"old mode {old}\nnew mode {new}\n"
+        elif not self.before and new and new != "100644":
+            header = f"new file mode {new}\n"
+        elif not self.after and old and old != "100644":
+            header = f"deleted file mode {old}\n"
+        if self.comparison is None:
+            reasons = {s.unavailable for s in (self.before, self.after) if s and s.unavailable}
+            return header + f"Text diff unavailable: {', '.join(sorted(reasons))}."
         patch = self.comparison.unified(
             f"a/{path}" if self.before else "/dev/null",
             f"b/{path}" if self.after else "/dev/null",
@@ -141,14 +143,14 @@ class Git:
             return None
         mode, kind, oid = raw.split(b"\t", 1)[0].decode().split()
         if kind == "commit":
-            return Source(None, 0, "submodule")
+            return Source(None, 0, "submodule", mode)
         if kind != "blob":
             return None
         size = int(self.run("cat-file", "-s", oid))
         if size > MAX_FILE_BYTES:
-            return Source(None, size, "file exceeds 512 KiB")
+            return Source(None, size, "file exceeds 512 KiB", mode)
         if mode == "120000":
-            return Source(None, size, "symlink")
+            return Source(None, size, "symlink", mode)
         return replace(Source.from_bytes(self.run("cat-file", "blob", oid)), mode=mode)
 
     def worktree_text(self, path: str, data: bytes) -> Source:
@@ -168,35 +170,37 @@ class Git:
 
     def worktree_source(self, path: str, git_mode: str | None) -> Source | None:
         file = self.root / path
+        if git_mode == "000000":
+            git_mode = None
         try:
             parent = file.parent.resolve()
             if not parent.is_relative_to(self.root):
-                return Source(None, 0, "path leaves the worktree")
+                return Source(None, 0, "path leaves the worktree", git_mode)
             mode = file.lstat().st_mode
             if stat.S_ISLNK(mode):
-                return Source(None, 0, "symlink")
+                return Source(None, 0, "symlink", "120000")
             if not stat.S_ISREG(mode):
-                return Source(None, 0, "not a regular file")
+                return Source(None, 0, "not a regular file", git_mode)
             # Don't follow a symlink if the file is replaced between lstat and open.
             fd = os.open(file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             with os.fdopen(fd, "rb") as stream:
                 info = os.fstat(stream.fileno())
                 if not stat.S_ISREG(info.st_mode):
-                    return Source(None, 0, "not a regular file")
+                    return Source(None, 0, "not a regular file", git_mode)
+                # Git supplies the effective mode even with core.fileMode=false.
+                # Untracked additions have no index entry yet.
+                if git_mode not in {"100644", "100755"}:
+                    git_mode = "100755" if info.st_mode & stat.S_IXUSR else "100644"
                 if info.st_size > MAX_FILE_BYTES:
-                    return Source(None, info.st_size, "file exceeds 512 KiB")
+                    return Source(None, info.st_size, "file exceeds 512 KiB", git_mode)
                 data = stream.read(MAX_FILE_BYTES + 1)
             if len(data) > MAX_FILE_BYTES:
-                return Source(None, len(data), "file exceeds 512 KiB")
-            # Use Git's effective mode for tracked paths (including core.fileMode=false).
-            # Untracked additions have no index entry yet.
-            if git_mode not in {"100644", "100755"}:
-                git_mode = "100755" if info.st_mode & stat.S_IXUSR else "100644"
+                return Source(None, len(data), "file exceeds 512 KiB", git_mode)
             return replace(self.worktree_text(path, data), mode=git_mode)
         except (FileNotFoundError, NotADirectoryError):
             return None
         except (OSError, RuntimeError):
-            return Source(None, 0, "file could not be read")
+            return Source(None, 0, "file could not be read", git_mode)
 
 
 @dataclass(frozen=True)

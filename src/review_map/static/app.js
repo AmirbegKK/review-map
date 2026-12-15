@@ -348,7 +348,9 @@ async function showDiff(path, focus) {
     const mode = $("dialog-mode");
     mode.hidden = true;
     if (change?.old_mode && change.new_mode && change.old_mode !== change.new_mode) {
-      const label = change.new_mode === "100755" ? "Добавлено право на запуск" : "Снято право на запуск";
+      const regular = [change.old_mode, change.new_mode].every((m) => m === "100644" || m === "100755");
+      const label = !regular ? "Изменился тип файла"
+        : change.new_mode === "100755" ? "Добавлено право на запуск" : "Снято право на запуск";
       mode.textContent = `${label} · ${change.old_mode} → ${change.new_mode}`;
       mode.hidden = false;
     } else if (change?.status !== "modified" && [change?.old_mode, change?.new_mode].includes("100755")) {

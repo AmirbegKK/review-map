@@ -368,25 +368,36 @@ def test_slow_source_lookup_cannot_outlive_the_worker(live_review, monkeypatch, 
 def test_other_tab_receives_the_final_check_even_with_a_delayed_poll(live_review, browser_page):
     expect = pytest.importorskip("playwright.sync_api").expect
     review, url = live_review
-    review.check.publish(CheckReport(status="running"), review.check.dispatch())
     page = browser_page
     held = []
 
     def delay(route):
+        # The tab still knows not_started. Hold a real status change, not an unchanged ACK.
+        review.check.publish(CheckReport(status="running"), review.check.dispatch())
         held.append((route, route.fetch()))
         page.evaluate("document.body.dataset.held = 'yes'")
 
     page.route("**/api/check?*", delay, times=1)
     page.goto(url)
     status = page.locator("#check-status")
-    expect(status).to_contain_text("В работе")
+    expect(status).to_contain_text("Не запускалась")
     expect(page.locator("body")).to_have_attribute("data-held", "yes")
     review.submit(Submission(outcome="done"))
     expect(page.locator("#session-mode")).to_have_text("Закрыто")
     expect(status).to_contain_text("Прервана")
     route, stale = held.pop()
-    with page.expect_response("**/api/check?*"):
-        route.fulfill(response=stale)
+    assert stale.json()["status"] == "running"
+    # Check the status only after the async poll has consumed the stale JSON.
+    page.evaluate("""() => {
+        const read = Response.prototype.json;
+        Response.prototype.json = async function() {
+            const data = await read.call(this);
+            if (this.url.includes('/api/check?')) requestAnimationFrame(() => window.consumed = data.status);
+            return data;
+        };
+    }""")
+    route.fulfill(response=stale)
+    page.wait_for_function("window.consumed === 'running'", timeout=5000)
     expect(status).to_contain_text("Прервана")
 
 
@@ -405,3 +416,32 @@ def test_legacy_snapshot_without_file_modes_requires_partial_coverage(repo, spec
         review.check.publish(report, key)
     partial = report.model_copy(update={"status": "partial", "note": "Старый снимок"})
     assert review.check.publish(partial, key)["coverage"]["missing_modes"] == ["logic.py"]
+
+
+def test_retry_of_accepted_report_needs_no_git_and_rejects_changed_input(
+    repo, spec, tmp_path_factory
+):
+    review = Review(Snapshot.capture(Git(repo), "HEAD"), spec)
+    key = review.check.dispatch()
+    review.check.publish(CheckReport(status="running"), key)
+    finding = {
+        "priority": "P2",
+        "area": "architecture",
+        "text": "Важная строка вне карты",
+        "anchor": {"path": ".gitignore", "start_line": 1, "end_line": 1},
+    }
+    report = CheckReport(
+        status="partial",
+        note="Нет времени",
+        findings=[finding],
+        receipts=[review.check.receipt(key)],
+    )
+    saved = review.check.publish(report, key)
+    repo.rename(tmp_path_factory.mktemp("removed") / "checkout")
+    assert review.check.publish(report, key) == saved
+    assert saved["findings"][0]["excerpt"] == ["ignored.txt"]
+    with pytest.raises(ReviewError, match="final report"):
+        review.check.publish(report.model_copy(update={"receipts": []}), key)
+    report.findings[0].text = "Другой текст"
+    with pytest.raises(ReviewError, match="final report"):
+        review.check.publish(report, key)

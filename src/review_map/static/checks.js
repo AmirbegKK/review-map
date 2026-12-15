@@ -11,7 +11,7 @@ function showCoverage(body, coverage) {
     return;
   }
   const c = coverage;
-  body.append(element("p", `Получено патчей: ${c.files} из ${c.total_files}. По отчёту сверено точек: ${c.points} из ${c.total_points}.`));
+  body.append(element("p", `Получено текстовых патчей: ${c.files} из ${c.total_files}. По отчёту сверено точек: ${c.points} из ${c.total_points}.`));
   const gaps = element("details", undefined, "check-gaps");
   if (!c.map_received) gaps.append(element("p", "Получение карты не подтверждено."));
   if (c.omitted_paths) gaps.append(element("p", `Пропущено при создании снимка: ${c.omitted_paths}`));

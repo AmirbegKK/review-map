@@ -16,6 +16,7 @@ from .coverage import Coverage
 from .snapshot import MAX_CHANGED_FILES, Snapshot
 
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]
+FINAL = {"complete", "partial", "failed"}
 
 
 class Finding(Input):
@@ -148,17 +149,20 @@ class ReviewCheck:
             return self._coverage.issue(path)
 
     def publish(self, report: CheckReport, key: str) -> dict:
-        self.authorize(key)
+        with self._lock:
+            self.authorize(key)
+            replay = self._report["status"] in FINAL
         if report.status in {"partial", "failed"} and not report.note:
             raise ReviewError("Explain what could not be checked.")
         has_results = report.status in {"complete", "partial"}
         if not has_results and (report.findings or report.receipts or report.checked_points):
             raise ReviewError("Publish findings and coverage in a complete or partial report.")
         payload = report.model_dump(exclude_none=True, exclude={"receipts", "checked_points"})
-        for finding, item in zip(report.findings, payload["findings"], strict=True):
-            if finding.point_id is not None and finding.point_id not in self._points:
-                raise ReviewError("The cited point is not in this map.")
-            item["excerpt"] = excerpt(self._snapshot, finding.anchor, limit=25)
+        if not replay:
+            for finding, item in zip(report.findings, payload["findings"], strict=True):
+                if finding.point_id is not None and finding.point_id not in self._points:
+                    raise ReviewError("The cited point is not in this map.")
+                item["excerpt"] = excerpt(self._snapshot, finding.anchor, limit=25)
         payload["findings"].sort(key=lambda f: f["priority"])
 
         with self._lock:
@@ -172,9 +176,16 @@ class ReviewCheck:
                 payload["coverage"] = self._coverage.confirm(
                     report.receipts, report.checked_points, complete=report.status == "complete"
                 )
-            if payload == self._report:
+            # Compare a retry with the accepted input, even if its Git blobs are gone.
+            expected = self._report
+            if replay:
+                submitted = [
+                    {k: v for k, v in f.items() if k != "excerpt"} for f in expected["findings"]
+                ]
+                expected = {**expected, "findings": submitted}
+            if payload == expected:
                 return self._report
-            if status in {"complete", "partial", "failed"}:
+            if status in FINAL:
                 raise ReviewError("This check already has a final report.")
             if has_results and status != "running":
                 raise ReviewError("Start this check before reporting results.")
