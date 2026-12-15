@@ -1,11 +1,12 @@
 # Author a decision map
 
-Read `git diff --no-ext-diff --no-textconv --no-renames BASE TARGET --` at the
-returned repo root, substituting the resolved hashes. For a worktree omit `TARGET`
-and inspect new regular files in `paths` that Git diff omits. Inspect old lines with
-`git show 'BASE:path'`, new lines with `git show 'TARGET:path'` or the working file
-for local edits. Count blank lines. Never substitute local files for a historical
-target.
+Inspect all changed files, including untracked additions and deletions. In local
+mode, `$DIR/sources/index.json` maps repository paths to numbered `old`/`new`
+copies in that directory. Read those copies, not current working files. For an
+unchanged file use `git show 'COMMIT:path'` at the repo root, substituting the
+exact base for old lines and the exact target (base for worktree) for new lines.
+In live mode use `read_review_source` for both changed and unchanged files.
+Count blank lines. Anchor the original repository path, never a numbered copy.
 
 Lead with the user's problem and concrete outcome. For refactors describe the
 maintenance problem. Explain behavior, risks and tradeoffs in plain language,
@@ -13,7 +14,8 @@ one decision per idea, not per file. Omit unknown reasons. State any gaps in
 coverage. If there are no readable lines to anchor, explain that instead of
 inventing a point.
 
-Use this JSON shape for both modes. Supply references to lines, not source text.
+Use this draft shape for both modes. Supply references to lines, not source text.
+The engine adds `version` and `binding` after validation.
 
 ```json
 {
