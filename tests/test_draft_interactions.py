@@ -180,7 +180,7 @@ def test_finishing_locks_even_empty_editors_until_the_server_replies(live_review
     expect(code.get_by_role("textbox")).to_be_disabled()
     code.get_by_role("button", name="Обсудить строку 3, Стало").click()
     expect(code.get_by_role("textbox")).to_have_accessible_name("Комментарий: Стало · стр. 2")
-    pending.fulfill(status=503, json={"error": "Повторите попытку"})
+    pending.fulfill(status=400, json={"error": "Повторите попытку"})
     expect(code.get_by_role("textbox")).to_be_enabled()
 
 
@@ -231,6 +231,38 @@ def test_full_queue_allows_edits_and_delivery_but_no_extra_draft(live_review, br
     code.get_by_role("button", name="Обсудить строку 41, Стало").click()
     expect(editor).to_have_count(0)
     assert len(review.as_dict()["discussion"]["reader"]["drafts"]) == 39
+    code.get_by_role("button", name="Свернуть", exact=True).click()
+    expect(code.locator(".message.user")).to_have_count(0)
+    code.get_by_role("button", name="Обсудить строку 40, Стало").click()
+    expect(code.locator(".message.user")).to_contain_text("Исправленный вопрос")
+    expect(editor).to_have_count(0)
+
+
+def test_slow_patch_restore_cannot_swallow_an_edit(live_review, browser_page):
+    expect = pytest.importorskip("playwright.sync_api").expect
+    review, url = live_review
+    page = browser_page
+    page.goto(url)
+    code = page.locator("#source")
+    code.get_by_role("button", name="Обсудить строку 2, Стало").click()
+    editor = code.locator("textarea")
+    editor.fill("До перезагрузки")
+    page.get_by_role("button", name="Изменения файла").click()
+    expect(page.get_by_role("dialog")).to_be_visible()
+    page.evaluate("() => journal.writing")
+    held = hold_requests(page, "**/api/diff?path=logic.py")
+    page.reload()
+    patch = held(0)
+    editor.focus()
+    page.keyboard.type("early")
+    expect(editor).to_have_value("До перезагрузки")
+    expect(page.locator("#save-state")).not_to_have_text("Сохранено")
+    patch.continue_()
+    page.locator("#close-diff").click()
+    editor.fill("После восстановления")
+    page.evaluate("() => journal.writing")
+    (draft,) = review.as_dict()["discussion"]["reader"]["drafts"]
+    assert draft["text"] == "После восстановления"
 
 
 @pytest.mark.parametrize("retry_text", ["Первая версия", "Дополненная версия"])

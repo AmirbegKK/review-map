@@ -401,10 +401,15 @@ def test_budget_counts_each_unchanged_file_once_across_sides(repo, trial_spec, m
     trial_spec.points[0].symbol_notes.append(note)
     total = sum((repo / name).stat().st_size for name in ("access.py", "helper.py"))
     monkeypatch.setattr("review_map.review.MAX_CAPTURE_BYTES", total)
-    assert Review(snapshot, trial_spec).snapshot.context.keys() == {"access.py", "helper.py"}
+    store, original = saved_review(repo, trial_spec)
+    assert original.snapshot.context.keys() == {"access.py", "helper.py"}
+    store.close()
     monkeypatch.setattr("review_map.review.MAX_CAPTURE_BYTES", total - 1)
     with pytest.raises(ReviewError, match="Unchanged map context"):
         Review(snapshot, trial_spec)
+    restored = History().resume(original.id)
+    assert restored.reading_material() == original.reading_material()
+    restored.release()
 
 
 def test_pause_receipt_can_be_retried_without_reopening_the_editor(repo, spec, browser_page):
@@ -439,3 +444,32 @@ def test_pause_receipt_can_be_retried_without_reopening_the_editor(repo, spec, b
     finally:
         web.close()
         store.close()
+
+
+@pytest.mark.parametrize("outcome", ["done", "cancelled", "paused"])
+def test_unreachable_viewer_after_submission_stays_read_only(repo, spec, browser_page, outcome):
+    expect = pytest.importorskip("playwright.sync_api").expect
+    store, review = saved_review(repo, spec)
+    store.close()
+    page = browser_page
+    with viewer("resume", review.id) as (process, url):
+        page.route(url + "api/discussion?*", lambda route: route.abort())
+        page.route(url + "api/submit", lambda route: route.abort())
+
+        def drop_confirmation(route):
+            assert route.fetch().json()["status"] == outcome
+            route.abort()
+
+        page.route(url + "api/submit", drop_confirmation, times=1)
+        page.goto(url)
+        if outcome == "done":
+            page.locator("#submit").click()
+        else:
+            page.get_by_label("Действия ревью").click()
+            page.locator("#pause" if outcome == "paused" else "#cancel").click()
+        expect(page.locator("#notice")).to_contain_text(f"проверьте ревью по ID {review.id}")
+        assert json.loads(process.communicate(timeout=10)[0])["status"] == outcome
+        code = page.locator("#source")
+        code.get_by_role("button", name="Обсудить строку 2, Стало").click()
+        expect(code.get_by_role("textbox")).to_have_count(0)
+        expect(page.locator("#submit")).to_be_disabled()

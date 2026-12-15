@@ -47,10 +47,13 @@ class LineNotes {
   get unsent() { return [...this.drafts.values()].filter((d) => d.text.trim()); }
   get sending() { return [...this.drafts.values()].some((d) => d.sending); }
 
-  canWrite(draft) {
-    if (draft?.text.trim()) return true;
+  get full() {
     const sent = [...this.messages.values()].filter((m) => m.role === "user").length;
-    if (sent + this.unsent.length < this.limit) return true;
+    return sent + this.unsent.length >= this.limit;
+  }
+
+  canWrite(draft) {
+    if (draft?.text.trim() || !this.full) return true;
     notice(`Лимит ревью — ${this.limit} комментариев вместе с черновиками. Можно изменить или удалить черновик.`);
     return false;
   }
@@ -224,6 +227,10 @@ class LineNotes {
       for (const item of anchored) this.collapsed.delete(this.key(item.anchor));
       if (anchored.length) {
         const first = anchored[0];
+        if (first.role && this.full) {
+          this.paint(root);
+          return;
+        }
         this.select(root, side, first.anchor.start_line, n, {columns: first.anchor.columns, quote: first.selection || first.quote});
         return;
       }

@@ -842,9 +842,9 @@ async function submitOutcome(outcome) {
       await request("submit", {method: "POST", headers: {"Content-Type": "application/json"}, body});
       return true;
     } catch (error) {
-      // The viewer may already have exited after committing a pause. Retry the
+      // The viewer may already have exited after accepting the outcome. Retry the
       // same receipt once, then keep the saved page read-only if still uncertain.
-      if (outcome !== "paused" || (error.status && error.status < 500 && error.status !== 404)) throw error;
+      if (error.status && error.status < 500 && error.status !== 404) throw error;
     }
   }
   return false;
@@ -875,7 +875,7 @@ async function submit(outcome) {
     const confirmed = await submitOutcome(outcome);
     map.finished = true;
     if (notes) { notes.finished = true; notes.drafts.clear(); notes.refresh(); }
-    notice(!confirmed ? `Правки сохранены. Пауза не подтверждена. Обновите страницу или продолжите ревью по ID ${map.id}.`
+    notice(!confirmed ? `Результат не подтверждён. Обновите страницу или проверьте ревью по ID ${map.id}.`
       : outcome === "paused" ? `Ревью сохранено. Попросите агента: «Продолжи ревью ${map.id}».`
       : outcome === "cancelled" ? "Ревью отменено." : "Ревью завершено.");
   } catch (error) {
@@ -889,6 +889,9 @@ async function submit(outcome) {
 
 async function init() {
   try {
+    // A modal escapes its parent's inert state. Protect both surfaces until
+    // restored views have loaded and the journal can accept the first edit.
+    document.body.inert = diffDialog.inert = true;
     map = await request("map");
     const verified = map.binding_status === "verified";
     $("unverified-map").hidden = verified;
@@ -945,10 +948,14 @@ async function init() {
       document.addEventListener("toggle", () => journal.change(80), true);
       window.addEventListener("pagehide", () => journal.change());
     }
+    document.body.inert = diffDialog.inert = false;
     watchReviewCheck(map.check, map.discussion?.live);
     if (notes) notes.watch();
     else notice("Карта открыта старым сервером. Открой новое ревью, чтобы комментировать строки.");
   } catch (error) {
+    document.body.inert = false;
+    $("layout").hidden = true;
+    $("submit").disabled = $("cancel").disabled = $("pause").disabled = $("send-drafts").disabled = true;
     notice(`Не удалось открыть ревью: ${error.message}`);
   }
 }

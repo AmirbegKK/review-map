@@ -268,7 +268,7 @@ class Review:
                 source = context.get(anchor.path) or self.snapshot.source(*key)
                 if anchor.path not in self.snapshot.changes and anchor.path not in context:
                     context_bytes += source.size
-                    if context_bytes > MAX_CAPTURE_BYTES:
+                    if self.snapshot.git is not None and context_bytes > MAX_CAPTURE_BYTES:
                         raise ReviewError(
                             "Unchanged map context exceeds 8 MiB; cite fewer unchanged files."
                         )

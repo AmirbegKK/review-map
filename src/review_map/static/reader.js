@@ -17,7 +17,7 @@ class ReaderJournal {
         this.recovered = true;
       }
     } catch { /* Storage is optional; the server remains authoritative. */ }
-    this.status("Сохранено");
+    this.status("Открываю…");
   }
 
   status(text, error = "") {
@@ -53,7 +53,10 @@ class ReaderJournal {
   start(position) {
     this.ready = true;
     if (this.recovered || current.pid !== position?.pid) this.change();
-    else this.content = JSON.stringify(this.state());
+    else {
+      this.content = JSON.stringify(this.state());
+      this.status("Сохранено");
+    }
   }
 
   async flush() {
