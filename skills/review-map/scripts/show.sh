@@ -1,16 +1,12 @@
 #!/bin/sh
 # Run as a client-managed background task. Some clients only deliver stdout on exit.
 set -eu
-dir=${1:?Expected a fresh private directory containing map.json}
+dir=${1:?Expected a fresh private directory}
 shift
 output="$dir/review.out"
-if [ ! -f "$dir/map.json" ]; then
-    echo "Missing $dir/map.json" >&2
-    exit 1
-fi
 
 if [ "${1:-}" = "--url" ]; then
-    # show flushes the URL before waiting for feedback. Wait only for startup.
+    # Both viewer commands flush the URL before waiting for feedback.
     remaining=120
     while [ ! -f "$dir/stopped" ]; do
         if [ -s "$output" ] && IFS= read -r url < "$output"; then
@@ -28,10 +24,20 @@ if [ "${1:-}" = "--url" ]; then
     exit 1
 fi
 
+if [ "${1:-}" = "--resume" ]; then
+    shift
+    set -- resume "$@"
+elif [ -f "$dir/map.json" ]; then
+    set -- show --map "$dir/map.json" "$@"
+else
+    echo "Missing $dir/map.json" >&2
+    exit 1
+fi
+
 umask 077
 set -C
 exec 3> "$output"
 trap 'touch "$dir/stopped"' EXIT
-sh "$(dirname "$0")/engine.sh" show --map "$dir/map.json" "$@" >&3
+sh "$(dirname "$0")/engine.sh" "$@" >&3
 # Keep a full copy for clients that truncate long tool results.
 tail -n +2 "$output"
