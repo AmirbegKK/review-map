@@ -196,7 +196,9 @@ the discussion. When the review is not loaded, use section 5 and read the return
 `check`. For a **requested retry on the same snapshot**, use `retry_review_check`
 with that ID on an open review and privately delegate the new `independent_review`
 as in 3b. If resume already returned a job, use it instead. Never retry automatically
-to get a different verdict. A running check can be replaced only once stalled.
+to get a different verdict. If a job was lost and the status is still `not_started`,
+tell the reader they can request a retry immediately. Resuming the same open
+session does not reissue a pending job. A running check can be replaced only once stalled.
 Without MCP or a separate agent, explain that a fresh check is unavailable.
 For **changed code**, start at section 1 with a new comparison.
 
