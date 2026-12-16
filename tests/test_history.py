@@ -10,6 +10,7 @@ from uuid import uuid4
 
 import pytest
 from conftest import git_at
+from test_draft_interactions import hold_requests
 from test_mcp import collect, open_http, server, tool, worker
 
 from review_map import ReviewError
@@ -616,8 +617,10 @@ def test_lost_submit_receipts_distinguish_unknown_check_from_confirmed_interrupt
         page = browser_page
         url = web.url(review.id)
         status = page.locator("#check-status")
+        attempts = []
 
         def drop_confirmation(route):
+            attempts.append(route.request.post_data_json)
             assert route.fetch().json()["status"] == outcome
             if outcome == "done":  # The discussion delivers the final check first.
                 expect(status).to_contain_text("Прервана")
@@ -635,6 +638,8 @@ def test_lost_submit_receipts_distinguish_unknown_check_from_confirmed_interrupt
         else:
             page.locator("#submit").click()
         expect(page.locator("#notice")).to_contain_text("Результат не подтверждён")
+        first, retry = attempts
+        assert retry == first
         assert review.check.read()["status"] == "interrupted"
         expected = "Итог не подтверждён" if outcome == "paused" else "Прервана"
         expect(status).to_have_text(f"{expected} · ранее P1")
@@ -644,6 +649,42 @@ def test_lost_submit_receipts_distinguish_unknown_check_from_confirmed_interrupt
             expect(page.locator("#check-body")).to_contain_text(f"Продолжи ревью {review.id}")
         page.locator(".check-previous > summary").click()
         expect(page.locator(".check-finding")).to_have_text(blocker["text"])
+    finally:
+        web.close()
+        store.close()
+
+
+def test_tab_missing_pause_keeps_its_unsaved_text_for_copying(repo, spec, browser_page):
+    expect = pytest.importorskip("playwright.sync_api").expect
+    store, review = saved_review(repo, spec, live=True)
+    web = LocalWeb(store)
+    web.start()
+    try:
+        page = browser_page
+        url = web.url(review.id)
+        poll = hold_requests(page, url + "api/discussion?*")
+        page.goto(url)
+        expect(page.locator("#save-state")).to_have_text("Сохранено")
+        page.route(url + "api/reader", lambda route: route.abort())
+        code = page.locator("#source")
+        code.get_by_role("button", name="Обсудить строку 2, Стало").click()
+        text = "Только в этой вкладке\n<сохранить как текст>"
+        code.get_by_role("textbox").fill(text)
+        expect(page.locator("#save-state")).to_contain_text("Не сохранено")
+
+        # A different tab paused before the pending poll reached the server.
+        review.submit(Submission(outcome="paused"))
+        poll(0).continue_()
+        expect(page.locator("#session-mode")).to_have_text("Закрыто")
+        expect(page.locator("#submit")).to_be_disabled()
+        code.get_by_role("button", name="Обсудить строку 3, Стало").click()
+        expect(code.get_by_role("textbox")).to_have_count(0)
+        panel = page.locator("#closed-tab")
+        expect(panel).to_contain_text(f"Продолжи ревью {review.id}")
+        panel.locator("summary").click()
+        expect(panel).to_contain_text("logic.py · Стало · стр. 2")
+        assert panel.locator("pre").text_content() == text
+        assert store.resume(review.id).discussion.reader["drafts"] == []
     finally:
         web.close()
         store.close()

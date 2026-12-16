@@ -121,8 +121,14 @@ class LineNotes {
         this.finished = update.finished;
         if (this.ingest(update.messages) || this.finished) this.refresh(update);
         delay = 600;
-      } catch {
+      } catch (error) {
         if (signal.aborted || this.finished) return;
+        // A pause revokes the old URL. A tab between polls can miss the final update.
+        if (error.status === 404) {
+          this.finished = true;
+          this.refresh({finished: true});
+          return;
+        }
         await new Promise((resolve) => setTimeout(resolve, delay));
         delay = Math.min(delay * 2, 8000);
       }

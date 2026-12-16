@@ -256,6 +256,27 @@ def test_mcp_retry_is_isolated_and_preserves_a_report_on_failure(repo, spec):
     asyncio.run(exercise())
 
 
+def test_explicit_retry_replaces_an_undelivered_job_before_running(repo, spec):
+    async def exercise():
+        async with server(repo) as session:
+            snapshot = await tool(session, "prepare_review", {})
+            opened = await tool(
+                session,
+                "open_review_map",
+                {"snapshot_id": snapshot["snapshot_id"], "map": spec.model_dump(mode="json")},
+            )
+            rid = {"review_id": opened["review_id"]}
+            retried = await tool(session, "retry_review_check", rid)
+            assert retried["snapshot_id"] == opened["snapshot_id"]
+            with pytest.raises(HTTPError) as denied:
+                worker(opened["independent_review"], "report", {"status": "running"})
+            assert denied.value.code == 403
+            started = worker(retried["independent_review"], "report", {"status": "running"})
+            assert started == {"status": "running", "attempt": 2}
+
+    asyncio.run(exercise())
+
+
 def test_stalled_worker_and_late_report_cannot_change_the_archive(live_review, monkeypatch):
     review, _ = live_review
     clock = 0

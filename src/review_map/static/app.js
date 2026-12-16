@@ -784,7 +784,7 @@ function restore(state, initial = false) {
     if (scope === "source" || scope.startsWith("test-code-")) notes.active.delete(scope);
   }
   if (past?.selection && notes?.drafts.has(past.selection.key)) notes.active.set("source", past.selection);
-  notice(map.finished ? "Ревью завершено." : "");
+  if (initial || !map.finished) notice(map.finished ? "Ревью завершено." : "");
   setSummary(past?.summaryOpen ?? (state.depth === 0 && !smallScreen.matches));
   render(!initial);
   for (const c of past?.cases || []) {
@@ -924,7 +924,10 @@ async function init() {
       if (!map.finished) journal = new ReaderJournal(map.id, map.discussion.reader);
       notes = new LineNotes(map.discussion, (update) => {
         feedbackState();
-        if (update?.finished) finishCheck?.(update.check);
+        if (update?.finished) {
+          finishCheck?.(update.check);
+          if (!notes.finishing && map.saved) showClosedTab();
+        }
         journal?.change();
       }, () => journal.flush());
     }
@@ -980,6 +983,25 @@ async function init() {
     $("layout").hidden = true;
     $("submit").disabled = $("cancel").disabled = $("pause").disabled = $("send-drafts").disabled = true;
     notice(`Не удалось открыть ревью: ${error.message}`);
+  }
+}
+
+function showClosedTab() {
+  const panel = $("closed-tab");
+  panel.hidden = false;
+  panel.textContent = `В этой вкладке ревью закрыто. Попросите агента: «Продолжи ревью ${map.id}».`;
+  // The server may not have received this tab's latest text. Keep it copyable
+  // even when the expired link can no longer load the associated patch.
+  const drafts = notes.unsent;
+  if (drafts.length) {
+    const copy = element("details");
+    copy.append(element("summary", `Скопируйте черновики этой вкладки перед закрытием · ${drafts.length}`));
+    for (const draft of drafts) {
+      copy.append(element("strong", `${draft.anchor.path} · ${notes.label(draft.anchor)}`), element("pre", draft.text));
+    }
+    panel.append(copy);
+    if (diffDialog.open) diffDialog.close();
+    panel.scrollIntoView({block: "center"});
   }
 }
 

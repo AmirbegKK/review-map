@@ -67,7 +67,9 @@ summary::-webkit-details-marker { display: none; }
 #resumed { padding: 6px var(--edge); color: var(--teal); background: #e6efe8; }
 #review-id { font: 11px/1.5 var(--mono); overflow-wrap: anywhere; user-select: all; }
 #notice:empty { display: none; }
-#unverified-map, #notice:not(:empty) { padding: 8px var(--edge); color: #61351e; background: #f4e5d2; }
+#unverified-map, #closed-tab, #notice:not(:empty) { padding: 8px var(--edge); color: #61351e; background: #f4e5d2; }
+#closed-tab { overflow-wrap: anywhere; }
+#closed-tab pre { white-space: pre-wrap; user-select: all; }
 #layout { display: grid; grid-template-columns: clamp(195px, 16.5vw, 244px) minmax(0, 1fr); gap: clamp(14px, 1.3vw, 24px); align-items: start; padding: 0 var(--edge) 40px; }
 .atlas { position: sticky; top: 50px; max-height: calc(100dvh - 50px); overflow-y: auto; scrollbar-width: thin; padding: 18px 12px 16px 0; border-inline-end: 1px solid var(--rule); }
 #layout.code-only { grid-template-columns: minmax(0, 1fr); }
