@@ -63,13 +63,15 @@ function watchReviewCheck(initial, live) {
   if (!initial) return;
   const panel = $("review-check"), summary = $("check-status"), body = $("check-body");
   let state, timer, generation = 0;
-  function updateSummary(requested) {
-    const {status, findings, total_files} = state;
+  function updateSummary(requested, label = checkLabels[state.status]) {
+    const {findings, total_files, previous} = state;
     const top = findings[0]?.priority;
-    summary.dataset.priority = top || "";
-    let text = checkLabels[status];
+    const priorBlocker = previous?.findings[0]?.priority === "P1";
+    summary.dataset.priority = priorBlocker ? "P1" : top || "";
+    let text = label;
     if (findings.length) text += ` · ${findings.length}` + (top ? ` · ${top}` : "");
     if (requested != null) text += ` · ${requested}/${total_files}`;
+    if (priorBlocker) text += " · ранее P1";
     if (summary.textContent !== text) summary.textContent = text;
   }
   function display(report) {
@@ -108,7 +110,7 @@ function watchReviewCheck(initial, live) {
       else display(report);
     } catch {
       if (started !== generation) return;
-      summary.textContent = "Нет связи с сервером";
+      updateSummary(null, "Нет связи с сервером");
     }
     if (!map.finished) timer = setTimeout(poll, 2000);
   }
@@ -117,8 +119,18 @@ function watchReviewCheck(initial, live) {
   window.addEventListener("pageshow", (event) => {
     if (event.persisted && !map.finished) poll();
   });
+  // The discussion can deliver the final report before both submit receipts are lost.
+  let receivedFinal = false;
   return (final) => {
+    if (receivedFinal) return;
     stop();
-    if (final) display(final);
+    if (final) {
+      receivedFinal = true;
+      display(final);
+    } else {
+      updateSummary(null, "Итог не подтверждён");
+      body.replaceChildren(element("p", `Показаны последние полученные данные. Попросите агента: «Продолжи ревью ${map.id}».`));
+      showReport(body, state);
+    }
   };
 }

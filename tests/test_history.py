@@ -20,9 +20,9 @@ from review_map.storage import History
 from review_map.web import LocalWeb
 
 
-def saved_review(repo, spec):
+def saved_review(repo, spec, *, live=False):
     snapshot = Snapshot.capture(Git(repo), "HEAD")
-    review = Review(snapshot, spec, expected_sha256=snapshot.ref.sha256)
+    review = Review(snapshot, spec, live=live, expected_sha256=snapshot.ref.sha256)
     store = Store(History())
     store.register(review)
     return store, review
@@ -589,6 +589,61 @@ def test_mode_only_change_reaches_worker_and_browser_after_resume(repo, spec, br
         page.locator("#patch-full").click()
         expect(page.locator("#dialog-code")).to_contain_text("#!/bin/sh")
         expect(page.locator("#dialog-mode")).to_be_visible()
+    finally:
+        web.close()
+        store.close()
+
+
+@pytest.mark.parametrize("outcome", ["paused", "done"])
+def test_lost_submit_receipts_distinguish_unknown_check_from_confirmed_interruption(
+    repo, spec, browser_page, outcome
+):
+    expect = pytest.importorskip("playwright.sync_api").expect
+    store, review = saved_review(repo, spec, live=True)
+    web = LocalWeb(store)
+    web.start()
+    try:
+        job = web.check_job(review)
+        worker(job, "report", {"status": "running"})
+        blocker = {
+            "priority": "P1",
+            "area": "correctness",
+            "text": "Удалено нужное правило.",
+            "anchor": {"path": "obsolete.py", "side": "old", "start_line": 1, "end_line": 1},
+        }
+        worker(job, "report", {"status": "complete", **collect(job), "findings": [blocker]})
+        worker(web.check_job(review, retry=True), "report", {"status": "running"})
+        page = browser_page
+        url = web.url(review.id)
+        status = page.locator("#check-status")
+
+        def drop_confirmation(route):
+            assert route.fetch().json()["status"] == outcome
+            if outcome == "done":  # The discussion delivers the final check first.
+                expect(status).to_contain_text("Прервана")
+            route.abort()
+
+        page.route(url + "api/submit", drop_confirmation)
+        if outcome == "paused":
+            page.route(url + "api/discussion?*", lambda route: route.abort())
+        page.goto(url)
+        expect(status).to_contain_text("В работе")
+        expect(status).to_contain_text("ранее P1")
+        if outcome == "paused":
+            page.get_by_label("Действия ревью").click()
+            page.locator("#pause").click()
+        else:
+            page.locator("#submit").click()
+        expect(page.locator("#notice")).to_contain_text("Результат не подтверждён")
+        assert review.check.read()["status"] == "interrupted"
+        expected = "Итог не подтверждён" if outcome == "paused" else "Прервана"
+        expect(status).to_have_text(f"{expected} · ранее P1")
+        page.locator("#review-check > summary").click()
+        expect(page.locator("#check-body")).not_to_contain_text("проверка прервётся")
+        if outcome == "paused":
+            expect(page.locator("#check-body")).to_contain_text(f"Продолжи ревью {review.id}")
+        page.locator(".check-previous > summary").click()
+        expect(page.locator(".check-finding")).to_have_text(blocker["text"])
     finally:
         web.close()
         store.close()
