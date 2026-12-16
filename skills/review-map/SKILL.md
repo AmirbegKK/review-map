@@ -96,9 +96,17 @@ On completion read the final JSON from task output (also in `review.out` after t
 URL). Handle `feedback` in chat, citing the anchors; `done` means no reader comments,
 `cancelled` means stop. On `paused` («Продолжить позже»), give the reader the
 `review_id` for later and stop. The URL expires on exit. Remove only your temporary review
-files once consumed. If a saved `check` is present, follow section 6. If the client
-cannot keep a background task alive, provide the foreground command for a separate
-terminal and ask for the final JSON.
+files once consumed. If a saved `check` is present, follow section 6.
+
+If the client cannot run a background task, give the reader a command for a
+separate terminal. Use `engine.sh` directly so the URL and final JSON appear
+there. Preserve any explicit range from section 4. Ask for the final JSON.
+
+```sh
+sh "$SKILL/scripts/engine.sh" show --repo "$REPO" --map "$DIR/map.json"
+# To resume instead:
+sh "$SKILL/scripts/engine.sh" resume "$ID"
+```
 
 ## 3b. Live mode
 

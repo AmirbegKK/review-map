@@ -247,8 +247,9 @@ claude mcp add --transport stdio review-map -- uv run --project /path/to/review-
 замечаний».
 
 1. `prepare_review(base, target?)` фиксирует сравнение. По умолчанию `HEAD` → worktree.
-   Чтобы включить коммиты ветки, передай результат `git merge-base HEAD <base-branch>` в `base`.
-   `target` фиксирует исторический коммит вместо worktree.
+   Для коммитов ветки передай результат `git merge-base HEAD <base-branch>` в `base`,
+   а `git rev-parse HEAD` — в `target`. Чтобы включить и локальные правки, оставь ту же
+   базу и опусти `target`.
 2. `read_review_source(snapshot_id, path, side, start_line, end_line)` читает от 1 до 200
    строк именно из этого снимка. По умолчанию берётся сторона `new` с первой строки.
    Для удалённого кода укажи `old`. Можно запросить и неизменённые файлы.
