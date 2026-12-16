@@ -425,12 +425,18 @@ def test_pause_receipt_can_be_retried_without_reopening_the_editor(repo, spec, b
     try:
         page = browser_page
         url = web.url(original.id)
+        attempts = []
 
-        def drop_confirmation(route):
-            assert route.fetch().json()["status"] == "paused"
-            route.abort()
+        def drop_first_confirmation(route):
+            attempts.append(route.request.post_data_json)
+            if len(attempts) == 1:
+                assert route.fetch().json()["status"] == "paused"
+                route.abort()
+            else:
+                route.continue_()
 
-        page.route(url + "api/submit", drop_confirmation, times=1)
+        # Removing the last route after abort can stall Chromium's immediate retry.
+        page.route(url + "api/submit", drop_first_confirmation)
         page.goto(url)
         code = page.locator("#source")
         code.get_by_role("button", name="Обсудить строку 2, Стало").click()
@@ -438,6 +444,8 @@ def test_pause_receipt_can_be_retried_without_reopening_the_editor(repo, spec, b
         page.get_by_label("Действия ревью").click()
         page.get_by_role("button", name="Продолжить позже").click()
         expect(page.locator("#notice")).to_contain_text("Ревью сохранено")
+        first, retry = attempts
+        assert retry == first
         code.get_by_role("button", name="Обсудить строку 3, Стало").click()
         expect(code.get_by_role("textbox")).to_have_count(0)
         with pytest.raises(HTTPError) as expired:
