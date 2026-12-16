@@ -884,9 +884,12 @@ async function submit(outcome) {
       return;
     }
     if (notes) {
-      notes.finishing = true;
+      notes.finishing = "saving";
       notes.refresh();
       await journal.flush();
+      // Until our POST starts, any closure came from another tab.
+      if (notes.finished) return;
+      notes.finishing = "submitting";
     }
     const confirmed = await submitOutcome(outcome);
     map.finished = true;
@@ -898,10 +901,11 @@ async function submit(outcome) {
       : confirmed.check?.status === "interrupted" ? "Ревью завершено. Независимая проверка была прервана."
       : "Ревью завершено.");
   } catch (error) {
-    notice(error.message);
+    if (map.saved && notes?.finishing && notes.finished) showClosedTab();
+    else notice(error.message);
   } finally {
     busy = false;
-    if (notes?.finishing) { notes.finishing = false; notes.refresh(); }
+    if (notes?.finishing) { notes.finishing = null; notes.refresh(); }
     feedbackState();
   }
 }
@@ -926,7 +930,7 @@ async function init() {
         feedbackState();
         if (update?.finished) {
           finishCheck?.(update.check);
-          if (!notes.finishing && map.saved) showClosedTab();
+          if (map.saved && notes.finishing !== "submitting") showClosedTab();
         }
         journal?.change();
       }, () => journal.flush());
@@ -988,6 +992,7 @@ async function init() {
 
 function showClosedTab() {
   const panel = $("closed-tab");
+  if (!panel.hidden) return;
   panel.hidden = false;
   panel.textContent = `В этой вкладке ревью закрыто. Попросите агента: «Продолжи ревью ${map.id}».`;
   // The server may not have received this tab's latest text. Keep it copyable

@@ -445,6 +445,7 @@ def test_pause_receipt_can_be_retried_without_reopening_the_editor(repo, spec, b
         page.get_by_label("Действия ревью").click()
         page.get_by_role("button", name="Продолжить позже").click()
         expect(page.locator("#notice")).to_contain_text("Ревью сохранено")
+        expect(page.locator("#closed-tab")).to_be_hidden()
         first, retry = attempts
         assert retry == first
         code.get_by_role("button", name="Обсудить строку 3, Стало").click()
@@ -654,7 +655,8 @@ def test_lost_submit_receipts_distinguish_unknown_check_from_confirmed_interrupt
         store.close()
 
 
-def test_tab_missing_pause_keeps_its_unsaved_text_for_copying(repo, spec, browser_page):
+@pytest.mark.parametrize("pausing", [False, True])
+def test_tab_missing_pause_keeps_its_unsaved_text_for_copying(repo, spec, browser_page, pausing):
     expect = pytest.importorskip("playwright.sync_api").expect
     store, review = saved_review(repo, spec, live=True)
     web = LocalWeb(store)
@@ -665,16 +667,27 @@ def test_tab_missing_pause_keeps_its_unsaved_text_for_copying(repo, spec, browse
         poll = hold_requests(page, url + "api/discussion?*")
         page.goto(url)
         expect(page.locator("#save-state")).to_have_text("Сохранено")
-        page.route(url + "api/reader", lambda route: route.abort())
+        pending_poll = poll(0)
+        if pausing:
+            page.evaluate("delete document.body.dataset.held")
+            save = hold_requests(page, url + "api/reader")
+        else:
+            page.route(url + "api/reader", lambda route: route.abort())
         code = page.locator("#source")
         code.get_by_role("button", name="Обсудить строку 2, Стало").click()
         text = "Только в этой вкладке\n<сохранить как текст>"
         code.get_by_role("textbox").fill(text)
-        expect(page.locator("#save-state")).to_contain_text("Не сохранено")
+        if pausing:
+            pending_save = save(0)
+            page.get_by_label("Действия ревью").click()
+            page.locator("#pause").click()
+            expect(code.get_by_role("textbox")).to_be_disabled()
+        else:
+            expect(page.locator("#save-state")).to_contain_text("Не сохранено")
 
         # A different tab paused before the pending poll reached the server.
         review.submit(Submission(outcome="paused"))
-        poll(0).continue_()
+        pending_poll.continue_()
         expect(page.locator("#session-mode")).to_have_text("Закрыто")
         expect(page.locator("#submit")).to_be_disabled()
         code.get_by_role("button", name="Обсудить строку 3, Стало").click()
@@ -682,6 +695,10 @@ def test_tab_missing_pause_keeps_its_unsaved_text_for_copying(repo, spec, browse
         panel = page.locator("#closed-tab")
         expect(panel).to_contain_text(f"Продолжи ревью {review.id}")
         panel.locator("summary").click()
+        if pausing:
+            pending_save.continue_()
+            expect(page.locator("#save-state")).to_contain_text("Не сохранено")
+            expect(panel.locator("pre")).to_be_visible()
         expect(panel).to_contain_text("logic.py · Стало · стр. 2")
         assert panel.locator("pre").text_content() == text
         assert store.resume(review.id).discussion.reader["drafts"] == []
