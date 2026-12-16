@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+from pydantic import Field
+
 from . import ReviewError
 from .anchors import Input
 from .integrity import SnapshotRef
@@ -10,6 +12,7 @@ from .snapshot import Git, Snapshot
 
 
 class SourceIndex(Input):
+    index_version: int = Field(default=1, strict=True, ge=1, le=2)
     snapshot: SnapshotRef
     changes: list[dict[str, str]]
     omitted_paths: int
@@ -31,13 +34,16 @@ def _material(snapshot: Snapshot) -> tuple[SourceIndex, dict[str, bytes]]:
             files[name] = source.text.encode("utf-8")
             item[side] = name
     index = SourceIndex(
-        snapshot=snapshot.ref, changes=changes, omitted_paths=snapshot.omitted_paths
+        index_version=2,
+        snapshot=snapshot.ref,
+        changes=changes,
+        omitted_paths=snapshot.omitted_paths,
     )
     return index, files
 
 
 def prepare(snapshot: Snapshot, directory: Path) -> dict:
-    if snapshot.git is None:
+    if snapshot.resumed or snapshot.git is None:
         raise ReviewError("Prepare a new comparison from Git.")
     if directory.resolve().is_relative_to(snapshot.git.root):
         raise ReviewError("Prepare sources outside the reviewed checkout.")
@@ -52,6 +58,13 @@ def prepare(snapshot: Snapshot, directory: Path) -> dict:
 def _verify_export(snapshot: Snapshot, directory: Path, index: SourceIndex) -> None:
     # Derive filenames from the snapshot, never from an edited index.
     current, files = _material(snapshot)
+    # 0.1 exports predate mode fields. The snapshot digest has already been checked.
+    if index.index_version == 1 and not any(
+        "old_mode" in item or "new_mode" in item for item in index.changes
+    ):
+        for item in current.changes:
+            item.pop("old_mode", None)
+            item.pop("new_mode", None)
     if index.changes != current.changes or index.omitted_paths != current.omitted_paths:
         raise ReviewError("Изменился индекс копий для чтения. Подготовьте снимок заново.")
     for name, content in files.items():

@@ -44,6 +44,13 @@ class SnapshotRef(Input):
             path: [source_identity(change.before), source_identity(change.after)]
             for path, change in snapshot.changes.items()
         }
+        # Commit IDs already bind modes. Extend the v2 worktree digest only for a
+        # mode change or executable addition, preserving existing text-only maps.
+        if snapshot.target is None:
+            for path, change in snapshot.changes.items():
+                base_mode = change.before.mode if change.before else "100644"
+                if change.after and change.after.mode and change.after.mode != base_mode:
+                    files[path].append(change.after.mode)
         return cls(
             base=snapshot.base,
             target=target,

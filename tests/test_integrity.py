@@ -12,7 +12,7 @@ from pydantic import ValidationError
 from test_mcp import open_http, tool
 
 from review_map import ReviewError
-from review_map.authoring import load_review
+from review_map.authoring import load_review, prepare
 from review_map.review import MapSpec, Review
 from review_map.snapshot import Git, Snapshot
 
@@ -132,6 +132,34 @@ def test_cli_checks_before_binding_and_again_before_starting_the_viewer(
     assert cli("validate", "--map", saved)["status"] == "verified"
     source.write_text(original.replace("403", "401"))
     cli("show", "--map", saved, "--no-browser", error="Карта устарела")
+
+
+def test_legacy_export_accepts_only_an_intact_pre_mode_index(repo, spec, tmp_path_factory):
+    outside = tmp_path_factory.mktemp("old-export")
+    draft = outside / "draft.json"
+    draft.write_text(spec.model_dump_json())
+    git = Git(repo)
+    sources = outside / "sources"
+    index = prepare(Snapshot.capture(git, "HEAD"), sources)
+    manifest = sources / "index.json"
+    for row in index["changes"]:
+        row.pop("old_mode", None)
+        row.pop("new_mode", None)
+    manifest.write_text(json.dumps(index))
+    with pytest.raises(ReviewError, match="Изменился индекс"):
+        load_review(git, draft, None, None, sources)
+
+    del index["index_version"]  # 0.1 did not write a format marker or modes.
+    manifest.write_text(json.dumps(index))
+    assert load_review(git, draft, None, None, sources).binding_status == "verified"
+    item = next(row for row in index["changes"] if row["path"] == "logic.py")
+    (sources / item["new"]).write_text("different\n")
+    with pytest.raises(ReviewError, match="Изменилась копия"):
+        load_review(git, draft, None, None, sources)
+    item["new"] = item["old"]
+    manifest.write_text(json.dumps(index))
+    with pytest.raises(ReviewError, match="Изменился индекс"):
+        load_review(git, draft, None, None, sources)
 
 
 def test_mcp_author_reads_and_binds_the_original_snapshot_after_local_edits(repo, spec):

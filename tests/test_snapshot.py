@@ -161,3 +161,67 @@ def test_timeout_does_not_consume_feedback_and_retry_is_idempotent(repo, spec):
     assert first["comments"][0]["anchor"]["start_line"] == 131
     with pytest.raises(ReviewError, match="already submitted"):
         view.submit(Submission(outcome="cancelled"))
+
+
+def test_executable_bit_is_bound_even_when_changed_paths_and_text_stay_the_same(repo, spec):
+    git_at(repo, "config", "core.fileMode", "true")
+    git = Git(repo)
+    original = Snapshot.capture(git, "HEAD")
+    saved = Review(original, spec, expected_sha256=original.ref.sha256).spec
+    for path in ("logic.py", "test_retry.py"):
+        (repo / path).chmod(0o755)
+        changed = Snapshot.capture(git, "HEAD")
+        assert changed.changes.keys() == original.changes.keys()
+        assert changed.source(path, "new").text == original.source(path, "new").text
+        assert "mode 100755" in changed.changes[path].diff(path)
+        with pytest.raises(ReviewError, match="Карта устарела"):
+            Review(changed, saved)
+        (repo / path).chmod(0o644)
+
+    git_at(repo, "config", "core.fileMode", "false")
+    git_at(repo, "update-index", "--chmod=+x", "logic.py")
+    staged = Snapshot.capture(git, "HEAD")
+    assert "new mode 100755" in staged.changes["logic.py"].diff("logic.py")
+    assert "400, 403" in staged.source("logic.py", "new").text
+
+
+@pytest.mark.parametrize("large", [False, True])
+def test_missing_text_does_not_hide_a_mode_change(repo, large):
+    git_at(repo, "config", "core.fileMode", "true")
+    file = repo / "tool"
+    file.write_bytes(b"x" * (512 * 1024 + 1) if large else b"\0binary")
+    file.chmod(0o755)
+    git_at(repo, "add", file.name)
+    git_at(repo, "commit", "-qm", "Executable", "--", file.name)
+    file.chmod(0o644)
+    worktree = Snapshot.capture(Git(repo), "HEAD")
+    git_at(repo, "commit", "-qm", "Remove execute bit", "--", file.name)
+    for snapshot in (worktree, Snapshot.capture(Git(repo), "HEAD^", "HEAD")):
+        item = next(i for i in snapshot.summary()["changes"] if i["path"] == file.name)
+        assert (item["old_mode"], item["new_mode"]) == ("100755", "100644")
+        for full in (False, True):
+            patch = snapshot.changes[file.name].diff(file.name, full=full)
+            assert patch.startswith("old mode 100755\nnew mode 100644\nText diff unavailable:")
+            assert ("512 KiB" if large else "binary") in patch
+
+
+def test_link_checked_out_as_text_retains_its_git_type(repo):
+    git_at(repo, "config", "core.symlinks", "true")
+    link = repo / "shortcut"
+    link.symlink_to("logic.py")
+    git_at(repo, "add", link.name)
+    git_at(repo, "commit", "-qm", "Add link", "--", link.name)
+    git_at(repo, "config", "core.symlinks", "false")
+    link.unlink()
+    git_at(repo, "checkout", "HEAD", "--", link.name)
+    assert link.is_file() and not link.is_symlink()
+    link.write_text("test_retry.py")
+    change = Snapshot.capture(Git(repo), "HEAD").changes[link.name]
+    assert change.before.mode == change.after.mode == "120000"
+    assert change.after.text is None and change.after.unavailable == "symlink"
+    assert "new mode" not in change.diff(link.name)
+
+    git_at(repo, "config", "core.symlinks", "true")
+    replaced = Snapshot.capture(Git(repo), "HEAD").changes[link.name]
+    assert "old mode 120000\nnew mode 100644" in replaced.diff(link.name)
+    assert replaced.after.text == "test_retry.py"

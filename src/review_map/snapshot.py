@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import stat
 import subprocess
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
@@ -24,6 +24,7 @@ class Source:
     text: str | None
     size: int
     unavailable: str | None = None
+    mode: str | None = None  # Older archives contain only the text.
 
     @classmethod
     def from_bytes(cls, content: bytes) -> Source:
@@ -55,6 +56,17 @@ class Change:
             return "deleted"
         return "modified"
 
+    @property
+    def missing_mode(self) -> bool:
+        return any(s and s.text is not None and not s.mode for s in (self.before, self.after))
+
+    def summary(self, path: str) -> dict[str, str]:
+        item = {"path": path, "status": self.status}
+        for side, source in (("old", self.before), ("new", self.after)):
+            if source and source.mode:
+                item[f"{side}_mode"] = source.mode
+        return item
+
     @cached_property
     def comparison(self) -> LineComparison | None:
         old = self.before.text if self.before else ""
@@ -64,17 +76,26 @@ class Change:
         return LineComparison(old, new)
 
     def diff(self, path: str, *, full: bool = False) -> str:
+        header = ""
+        old = self.before.mode if self.before else None
+        new = self.after.mode if self.after else None
+        if self.missing_mode:
+            header = "File modes unavailable in this archive.\n"
+        elif old and new and old != new:
+            header = f"old mode {old}\nnew mode {new}\n"
+        elif not self.before and new and new != "100644":
+            header = f"new file mode {new}\n"
+        elif not self.after and old and old != "100644":
+            header = f"deleted file mode {old}\n"
         if self.comparison is None:
             reasons = {s.unavailable for s in (self.before, self.after) if s and s.unavailable}
-            return f"Text diff unavailable: {', '.join(sorted(reasons))}."
-        return (
-            self.comparison.unified(
-                f"a/{path}" if self.before else "/dev/null",
-                f"b/{path}" if self.after else "/dev/null",
-                full=full,
-            )
-            or "No text difference (empty file or metadata change)."
+            return header + f"Text diff unavailable: {', '.join(sorted(reasons))}."
+        patch = self.comparison.unified(
+            f"a/{path}" if self.before else "/dev/null",
+            f"b/{path}" if self.after else "/dev/null",
+            full=full,
         )
+        return header + patch or "No text difference (empty file or metadata change)."
 
 
 def valid_path(path: str) -> bool:
@@ -96,7 +117,7 @@ class Git:
     def run(self, *args: str, data: bytes | None = None) -> bytes:
         try:
             result = subprocess.run(
-                ["git", "-C", str(self.root), *args],
+                ["git", "--no-replace-objects", "-C", str(self.root), *args],
                 input=data,
                 capture_output=True,
                 check=True,
@@ -122,15 +143,15 @@ class Git:
             return None
         mode, kind, oid = raw.split(b"\t", 1)[0].decode().split()
         if kind == "commit":
-            return Source(None, 0, "submodule")
+            return Source(None, 0, "submodule", mode)
         if kind != "blob":
             return None
         size = int(self.run("cat-file", "-s", oid))
         if size > MAX_FILE_BYTES:
-            return Source(None, size, "file exceeds 512 KiB")
+            return Source(None, size, "file exceeds 512 KiB", mode)
         if mode == "120000":
-            return Source(None, size, "symlink")
-        return Source.from_bytes(self.run("cat-file", "blob", oid))
+            return Source(None, size, "symlink", mode)
+        return replace(Source.from_bytes(self.run("cat-file", "blob", oid)), mode=mode)
 
     def worktree_text(self, path: str, data: bytes) -> Source:
         source = Source.from_bytes(data)
@@ -147,33 +168,40 @@ class Git:
             return Source(normalized.decode(), source.size)
         return source
 
-    def worktree_source(self, path: str) -> Source | None:
+    def worktree_source(self, path: str, git_mode: str | None) -> Source | None:
         file = self.root / path
+        if git_mode == "000000":
+            git_mode = None
         try:
             parent = file.parent.resolve()
             if not parent.is_relative_to(self.root):
-                return Source(None, 0, "path leaves the worktree")
+                return Source(None, 0, "path leaves the worktree", git_mode)
             mode = file.lstat().st_mode
-            if stat.S_ISLNK(mode):
-                return Source(None, 0, "symlink")
+            # With core.symlinks=false Git checks out a link as a regular file.
+            if stat.S_ISLNK(mode) or git_mode == "120000":
+                return Source(None, 0, "symlink", "120000")
             if not stat.S_ISREG(mode):
-                return Source(None, 0, "not a regular file")
+                return Source(None, 0, "not a regular file", git_mode)
             # Don't follow a symlink if the file is replaced between lstat and open.
             fd = os.open(file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             with os.fdopen(fd, "rb") as stream:
                 info = os.fstat(stream.fileno())
                 if not stat.S_ISREG(info.st_mode):
-                    return Source(None, 0, "not a regular file")
+                    return Source(None, 0, "not a regular file", git_mode)
+                # Git supplies the effective mode even with core.fileMode=false.
+                # Untracked additions have no index entry yet.
+                if git_mode is None:
+                    git_mode = "100755" if info.st_mode & stat.S_IXUSR else "100644"
                 if info.st_size > MAX_FILE_BYTES:
-                    return Source(None, info.st_size, "file exceeds 512 KiB")
+                    return Source(None, info.st_size, "file exceeds 512 KiB", git_mode)
                 data = stream.read(MAX_FILE_BYTES + 1)
             if len(data) > MAX_FILE_BYTES:
-                return Source(None, len(data), "file exceeds 512 KiB")
-            return self.worktree_text(path, data)
+                return Source(None, len(data), "file exceeds 512 KiB", git_mode)
+            return replace(self.worktree_text(path, data), mode=git_mode)
         except (FileNotFoundError, NotADirectoryError):
             return None
         except (OSError, RuntimeError):
-            return Source(None, 0, "file could not be read")
+            return Source(None, 0, "file could not be read", git_mode)
 
 
 @dataclass(frozen=True)
@@ -186,15 +214,18 @@ class Snapshot:
     omitted_paths: int
     # On resume, unchanged files cited by the map must also work without a checkout.
     context: dict[str, Source] = field(default_factory=dict)
+    # A resumed MCP session can still read extra blobs at the original commit IDs.
+    resumed: bool = False
 
     @classmethod
     def capture(cls, git: Git, base_ref: str, target_ref: str | None = None) -> Snapshot:
         base = git.commit(base_ref)
         target = git.commit(target_ref) if target_ref is not None else None
         refs = [base, target] if target else [base]
-        names = git.run(
+        raw = git.run(
             "diff",
-            "--name-only",
+            "--raw",
+            "--no-color",
             "-z",
             "--no-renames",
             "--no-ext-diff",
@@ -202,9 +233,16 @@ class Snapshot:
             *refs,
             "--",
         )
+        # With renames disabled each raw record has one NUL-delimited path.
+        fields = raw.split(b"\0")[:-1]
+        modes = {
+            os.fsdecode(path): header.split()[1].decode("ascii")
+            for header, path in zip(fields[::2], fields[1::2], strict=True)
+        }
+        candidates = set(modes)
         if target is None:
-            names += git.run("ls-files", "--others", "--exclude-standard", "-z")
-        candidates = {os.fsdecode(path) for path in names.split(b"\0") if path}
+            names = git.run("ls-files", "--others", "--exclude-standard", "-z")
+            candidates.update(os.fsdecode(path) for path in names.split(b"\0") if path)
         paths = sorted(filter(valid_path, candidates))
         if len(paths) > MAX_CHANGED_FILES:
             raise ReviewError(
@@ -215,7 +253,11 @@ class Snapshot:
         captured_bytes = 0
         for path in paths:
             before = git.tree_source(base, path)
-            after = git.tree_source(target, path) if target else git.worktree_source(path)
+            after = (
+                git.tree_source(target, path)
+                if target
+                else git.worktree_source(path, modes.get(path))
+            )
             if before is not None or after is not None:
                 changes[path] = Change(before, after)
             captured_bytes += sum(s.size for s in (before, after) if s and s.text is not None)
@@ -248,8 +290,6 @@ class Snapshot:
         return {
             "snapshot_id": self.id,
             **self.ref.model_dump(),
-            "changes": [
-                {"path": path, "status": change.status} for path, change in self.changes.items()
-            ],
+            "changes": [change.summary(path) for path, change in self.changes.items()],
             "omitted_paths": self.omitted_paths,
         }

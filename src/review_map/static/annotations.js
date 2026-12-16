@@ -116,12 +116,19 @@ class LineNotes {
     while (!this.finished && !signal.aborted) {
       try {
         const update = await request(`discussion?after=${this.cursor}&wait=1`, {signal});
+        if (signal.aborted || this.finished) return;
         this.cursor = update.cursor;
         this.finished = update.finished;
-        if (this.ingest(update.messages) || this.finished) this.refresh();
+        if (this.ingest(update.messages) || this.finished) this.refresh(update);
         delay = 600;
-      } catch {
+      } catch (error) {
         if (signal.aborted || this.finished) return;
+        // A pause revokes the old URL. A tab between polls can miss the final update.
+        if (error.status === 404) {
+          this.finished = true;
+          this.refresh({finished: true});
+          return;
+        }
         await new Promise((resolve) => setTimeout(resolve, delay));
         delay = Math.min(delay * 2, 8000);
       }
@@ -295,9 +302,9 @@ class LineNotes {
     offer.line.after(action);
   }
 
-  refresh() {
+  refresh(update) {
     for (const root of document.querySelectorAll("[data-note-path]")) this.paint(root);
-    this.changed();
+    this.changed(update);
   }
 
   paint(root) {

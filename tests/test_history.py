@@ -3,15 +3,15 @@ import json
 import os
 import subprocess
 import sys
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.error import HTTPError
 from uuid import uuid4
 
 import pytest
-from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
-from test_mcp import open_http, tool
+from conftest import git_at
+from test_draft_interactions import hold_requests
+from test_mcp import collect, open_http, server, tool, worker
 
 from review_map import ReviewError
 from review_map.checks import CheckReport
@@ -21,9 +21,9 @@ from review_map.storage import History
 from review_map.web import LocalWeb
 
 
-def saved_review(repo, spec):
+def saved_review(repo, spec, *, live=False):
     snapshot = Snapshot.capture(Git(repo), "HEAD")
-    review = Review(snapshot, spec, expected_sha256=snapshot.ref.sha256)
+    review = Review(snapshot, spec, live=live, expected_sha256=snapshot.ref.sha256)
     store = Store(History())
     store.register(review)
     return store, review
@@ -35,20 +35,22 @@ def test_snapshot_survives_checkout_removal_and_other_reviews(repo, trial_spec, 
     store, original = saved_review(repo, trial_spec)
     root = Git(repo).root
     before = original.reading_material()
+    key = original.check.dispatch()
+    original.check.publish(CheckReport(status="running"), key)
     report = original.check.publish(
         CheckReport(
             status="partial",
             note="Бинарный файл",
             findings=[
                 {
+                    "priority": "P3",
                     "area": "map",
                     "text": "Значение тарифа",
                     "anchor": {"path": "access.py", "start_line": 4, "end_line": 4},
                 }
             ],
         ),
-        original.snapshot,
-        original.points,
+        key,
     )
     store.close()
     history = History()
@@ -57,13 +59,16 @@ def test_snapshot_survives_checkout_removal_and_other_reviews(repo, trial_spec, 
         other.close()
     assert len(history.list(root)) == 7
     assert history.list(root.parent) == []
+    other_repo = tmp_path_factory.mktemp("other-checkout")
+    git_at(other_repo, "init", "-q")
     with pytest.raises(ReviewError, match="не найдено"):
-        history.resume(original.id, repo=root.parent)
+        history.resume(original.id, git=Git(other_repo))
     repo.rename(tmp_path_factory.mktemp("removed") / "checkout")
     resumed = history.resume(original.id)
     assert resumed.reading_material() == before
     assert resumed.check.read() == report
-    assert resumed.check.worker_key != original.check.worker_key
+    with pytest.raises(PermissionError):
+        resumed.check.authorize(key)
     assert resumed.access != original.access
     assert resumed.detail("helper", "file")["lines"][0] == "def number(response):"
     assert "trial" in resumed.points["retry"].symbol_notes[0]["excerpt"][-1]
@@ -109,7 +114,7 @@ def test_acknowledgement_and_edited_draft_survive_restart(repo, spec):
         review.checkpoint(Checkpoint(revision=3, drafts=[]))
     with pytest.raises(ReviewError, match="другой вкладке"):
         review.submit(Submission(outcome="cancelled", revision=2))
-    review.check.publish(CheckReport(status="running"), review.snapshot, review.points)
+    review.check.publish(CheckReport(status="running"), review.check.dispatch())
     store.close()
 
     resumed = History().resume(review.id)
@@ -130,7 +135,7 @@ def test_acknowledgement_and_edited_draft_survive_restart(repo, spec):
     archived.release()
 
 
-def test_maps_from_one_capture_keep_their_own_context(repo, trial_spec):
+def test_maps_from_one_capture_keep_their_own_context(repo, trial_spec, tmp_path_factory):
     history = History()
     store = Store(history)
     snapshot = Snapshot.capture(Git(repo), "HEAD")
@@ -142,6 +147,14 @@ def test_maps_from_one_capture_keep_their_own_context(repo, trial_spec):
     second.points.pop(1)
     a = store.open(snapshot.id, first)
     b = store.open(snapshot.id, second)
+    repo.rename(tmp_path_factory.mktemp("removed") / "checkout")
+    assert store.snapshot(snapshot.id).source("helper.py", "new").text
+    assert store.snapshot(snapshot.id).source("access.py", "new").text
+    # Opening a third map must not persist the union in that map's own archive.
+    third = second.model_copy(deep=True)
+    third.points[0].symbol_notes = []
+    c = store.open(snapshot.id, third)
+    assert not c.snapshot.context
     store.close()
     resumed = Store(history)
     resumed.resume(a.id)
@@ -157,6 +170,8 @@ def test_maps_from_one_capture_keep_their_own_context(repo, trial_spec):
 
 def test_failed_write_does_not_acknowledge_or_finish(repo, spec):
     store, review = saved_review(repo, spec)
+    key = review.check.dispatch()
+    review.check.publish(CheckReport(status="failed", note="Нет соединения"), key)
     with store.history.connect() as db:
         db.execute("""CREATE TRIGGER broken BEFORE UPDATE ON reviews
                       BEGIN SELECT RAISE(FAIL, 'disk error'); END""")
@@ -171,6 +186,9 @@ def test_failed_write_does_not_acknowledge_or_finish(repo, spec):
         )
     with pytest.raises(ReviewError, match="disk error"):
         review.submit(Submission(outcome="done"))
+    with pytest.raises(ReviewError, match="disk error"):
+        review.check.dispatch(retry=True)
+    assert review.check.read()["status"] == "failed"
     assert not review.result.done() and review.discussion.read()["cursor"] == 0
     store.close()
 
@@ -189,36 +207,22 @@ def test_mcp_resumes_only_this_checkout_and_skips_answered_questions(repo, spec)
         for text in ("Первый", "Второй")
     ]
     review.discussion.reply(questions[0]["id"], "Уже ответили")
-    review.check.publish(CheckReport(status="running"), review.snapshot, review.points)
+    key = review.check.dispatch()
+    review.check.publish(CheckReport(status="running"), key)
     store.close()
     (repo / "logic.py").unlink()
 
-    @asynccontextmanager
-    async def server():
-        params = StdioServerParameters(
-            command=sys.executable,
-            args=["-m", "review_map", "serve", "--repo", str(repo), "--no-browser"],
-            env={"REVIEW_MAP_HOME": os.environ["REVIEW_MAP_HOME"]},
-        )
-        async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
-            await session.initialize()
-            yield session
-
     async def exercise():
         rid = {"review_id": review.id}
-        async with server() as session:
+        async with server(repo) as session:
             listed = await tool(session, "list_reviews", {})
             assert [r["id"] for r in listed["reviews"]] == [review.id]
             opened = await tool(session, "resume_review", rid)
             assert not opened["finished"]
             job = opened["independent_review"]
-            assert job["worker_key"] != review.check.worker_key
-            for status in ("running", "complete"):
-                open_http(
-                    job["report_url"],
-                    data=json.dumps({"status": status}).encode(),
-                    headers={"Content-Type": "application/json", "X-Review-Key": job["worker_key"]},
-                )
+            assert job["worker_key"] != key
+            worker(job, "report", {"status": "running"})
+            worker(job, "report", {"status": "complete", **collect(job)})
             assert review.id not in opened["url"]
             material = open_http(opened["url"] + "api/map")
             assert "403" in material["points"]["retry"]["excerpt"][0]
@@ -238,7 +242,8 @@ def test_mcp_resumes_only_this_checkout_and_skips_answered_questions(repo, spec)
                     "Origin": opened["url"].split("/r/")[0],
                 },
             )
-            assert (await tool(session, "wait_review_feedback", rid))["status"] == "paused"
+            paused = await tool(session, "wait_review_feedback", rid)
+            assert paused["status"] == "paused" and paused["check"]["status"] == "complete"
             with pytest.raises(HTTPError) as expired:
                 open_http(opened["url"] + "api/map")
             assert expired.value.code == 404
@@ -246,9 +251,10 @@ def test_mcp_resumes_only_this_checkout_and_skips_answered_questions(repo, spec)
             assert resumed["url"] != opened["url"] and not resumed["finished"]
             assert "independent_review" not in resumed
             assert (await tool(session, "resume_review", rid))["url"] == resumed["url"]
-        async with server() as session:
+        async with server(repo) as session:
             again = await tool(session, "resume_review", rid)
             assert again["url"] != opened["url"]
+            assert again["check"] == paused["check"]
             assert again["discussion"]["messages"][-1]["text"] == "Принято"
 
     asyncio.run(exercise())
@@ -420,12 +426,18 @@ def test_pause_receipt_can_be_retried_without_reopening_the_editor(repo, spec, b
     try:
         page = browser_page
         url = web.url(original.id)
+        attempts = []
 
-        def drop_confirmation(route):
-            assert route.fetch().json()["status"] == "paused"
-            route.abort()
+        def drop_first_confirmation(route):
+            attempts.append(route.request.post_data_json)
+            if len(attempts) == 1:
+                assert route.fetch().json()["status"] == "paused"
+                route.abort()
+            else:
+                route.continue_()
 
-        page.route(url + "api/submit", drop_confirmation, times=1)
+        # Removing the last route after abort can stall Chromium's immediate retry.
+        page.route(url + "api/submit", drop_first_confirmation)
         page.goto(url)
         code = page.locator("#source")
         code.get_by_role("button", name="Обсудить строку 2, Стало").click()
@@ -433,6 +445,9 @@ def test_pause_receipt_can_be_retried_without_reopening_the_editor(repo, spec, b
         page.get_by_label("Действия ревью").click()
         page.get_by_role("button", name="Продолжить позже").click()
         expect(page.locator("#notice")).to_contain_text("Ревью сохранено")
+        expect(page.locator("#closed-tab")).to_be_hidden()
+        first, retry = attempts
+        assert retry == first
         code.get_by_role("button", name="Обсудить строку 3, Стало").click()
         expect(code.get_by_role("textbox")).to_have_count(0)
         with pytest.raises(HTTPError) as expired:
@@ -473,3 +488,220 @@ def test_unreachable_viewer_after_submission_stays_read_only(repo, spec, browser
         code.get_by_role("button", name="Обсудить строку 2, Стало").click()
         expect(code.get_by_role("textbox")).to_have_count(0)
         expect(page.locator("#submit")).to_be_disabled()
+
+
+def test_resumed_worker_uses_original_git_for_unmapped_callers_and_keeps_citations(
+    repo, spec, tmp_path_factory
+):
+    caller = repo / "caller.py"
+    original = "if should_retry(status): retry()"
+    caller.write_text(original + "\n")
+    git_at(repo, "add", caller.name)
+    git_at(repo, "commit", "-qm", "Add caller", "--", caller.name)
+    store, review = saved_review(repo, spec)
+    assert caller.name not in review.snapshot.context and caller.name not in review.snapshot.changes
+    store.close()
+    caller.write_text("changed after capture\n")
+    git_at(repo, "commit", "-qm", "Change caller", "--", caller.name)
+    git_at(repo, "replace", review.snapshot.base, "HEAD")
+    assert git_at(repo, "show", f"{review.snapshot.base}:{caller.name}") == "changed after capture"
+    caller.write_text("unstaged edit\n")
+    anchor = {"path": caller.name, "side": "new", "start_line": 1, "end_line": 1}
+
+    async def exercise():
+        async with server(repo) as session:
+            rid = {"review_id": review.id}
+            opened = await tool(session, "resume_review", rid)
+            job = opened["independent_review"]
+            worker(job, "report", {"status": "running"})
+            assert open_http(opened["url"] + "api/map")["resumed"]
+            assert worker(job, "source", **anchor)["lines"] == [original]
+            source = {"snapshot_id": opened["snapshot_id"], **anchor}
+            assert (await tool(session, "read_review_source", source))["lines"] == [original]
+            args = {"snapshot_id": opened["snapshot_id"], "map": spec.model_dump(mode="json")}
+            assert (await session.call_tool("open_review_map", args)).isError
+            finding = {
+                "area": "architecture",
+                "priority": "P2",
+                "text": "Стоит проверить вызывающий код.",
+                "anchor": anchor,
+            }
+            worker(job, "report", {"status": "complete", **collect(job), "findings": [finding]})
+            check = (await tool(session, "get_review_check", rid))["check"]
+            assert check["findings"][0]["excerpt"] == [original]
+
+    asyncio.run(exercise())
+    repo.rename(tmp_path_factory.mktemp("removed") / "checkout")
+    offline = History().resume(review.id)
+    with pytest.raises(ReviewError, match="No new source"):
+        offline.snapshot.source(caller.name, "new")
+    result = offline.submit(Submission(outcome="done"))
+    assert result["check"]["findings"][0]["excerpt"] == [original]
+    offline.release()
+
+
+def test_old_terminal_receipt_allows_only_the_original_submission(repo, spec):
+    store, review = saved_review(repo, spec)
+    key = review.check.dispatch()
+    review.check.publish(CheckReport(status="failed", note="Нет связи"), key)
+    result = review.submit(Submission(outcome="done"))
+    store.close()
+    with store.history.connect() as db:
+        db.execute(
+            "UPDATE reviews SET result=json_remove(result, '$.check') WHERE id=?", (review.id,)
+        )
+    restored = store.history.resume(review.id)
+    assert restored.submit(Submission(outcome="done")) == result
+    with pytest.raises(ReviewError, match="already submitted"):
+        restored.submit(Submission(outcome="cancelled"))
+    restored.release()
+
+
+def test_mode_only_change_reaches_worker_and_browser_after_resume(repo, spec, browser_page):
+    expect = pytest.importorskip("playwright.sync_api").expect
+    git_at(repo, "config", "core.fileMode", "true")
+    script = repo / "run.sh"
+    script.write_text("#!/bin/sh\nexit 0\n")
+    script.chmod(0o755)
+    git_at(repo, "add", script.name)
+    git_at(repo, "commit", "-qm", "Add executable", "--", script.name)
+    script.chmod(0o644)
+    store, original = saved_review(repo, spec)
+    store.close()
+    git_at(repo, "commit", "-qm", "Remove execute permission", "--", script.name)
+    committed = Snapshot.capture(Git(repo), "HEAD^", "HEAD")
+    script.chmod(0o755)
+    frozen = "old mode 100755\nnew mode 100644\n"
+    assert committed.changes[script.name].diff(script.name) == frozen
+
+    store = Store(History())
+    review = store.resume(original.id, live=True)
+    web = LocalWeb(store)
+    web.start()
+    try:
+        job = web.check_job(review)
+        worker(job, "report", {"status": "running"})
+        assert worker(job, "diff", path=script.name)["diff"] == frozen
+        worker(job, "report", {"status": "complete", **collect(job)})
+        page = browser_page
+        page.goto(web.url(review.id))
+        page.locator("#inventory > summary").click()
+        page.locator("#files").get_by_role("button", name=script.name, exact=False).click()
+        expect(page.locator("#dialog-mode")).to_have_text("Снято право на запуск · 100755 → 100644")
+        page.locator("#patch-full").click()
+        expect(page.locator("#dialog-code")).to_contain_text("#!/bin/sh")
+        expect(page.locator("#dialog-mode")).to_be_visible()
+    finally:
+        web.close()
+        store.close()
+
+
+@pytest.mark.parametrize("outcome", ["paused", "done"])
+def test_lost_submit_receipts_distinguish_unknown_check_from_confirmed_interruption(
+    repo, spec, browser_page, outcome
+):
+    expect = pytest.importorskip("playwright.sync_api").expect
+    store, review = saved_review(repo, spec, live=True)
+    web = LocalWeb(store)
+    web.start()
+    try:
+        job = web.check_job(review)
+        worker(job, "report", {"status": "running"})
+        blocker = {
+            "priority": "P1",
+            "area": "correctness",
+            "text": "Удалено нужное правило.",
+            "anchor": {"path": "obsolete.py", "side": "old", "start_line": 1, "end_line": 1},
+        }
+        worker(job, "report", {"status": "complete", **collect(job), "findings": [blocker]})
+        worker(web.check_job(review, retry=True), "report", {"status": "running"})
+        page = browser_page
+        url = web.url(review.id)
+        status = page.locator("#check-status")
+        attempts = []
+
+        def drop_confirmation(route):
+            attempts.append(route.request.post_data_json)
+            assert route.fetch().json()["status"] == outcome
+            if outcome == "done":  # The discussion delivers the final check first.
+                expect(status).to_contain_text("Прервана")
+            route.abort()
+
+        page.route(url + "api/submit", drop_confirmation)
+        if outcome == "paused":
+            page.route(url + "api/discussion?*", lambda route: route.abort())
+        page.goto(url)
+        expect(status).to_contain_text("В работе")
+        expect(status).to_contain_text("ранее P1")
+        if outcome == "paused":
+            page.get_by_label("Действия ревью").click()
+            page.locator("#pause").click()
+        else:
+            page.locator("#submit").click()
+        expect(page.locator("#notice")).to_contain_text("Результат не подтверждён")
+        first, retry = attempts
+        assert retry == first
+        assert review.check.read()["status"] == "interrupted"
+        expected = "Итог не подтверждён" if outcome == "paused" else "Прервана"
+        expect(status).to_have_text(f"{expected} · ранее P1")
+        page.locator("#review-check > summary").click()
+        expect(page.locator("#check-body")).not_to_contain_text("проверка прервётся")
+        if outcome == "paused":
+            expect(page.locator("#check-body")).to_contain_text(f"Продолжи ревью {review.id}")
+        page.locator(".check-previous > summary").click()
+        expect(page.locator(".check-finding")).to_have_text(blocker["text"])
+    finally:
+        web.close()
+        store.close()
+
+
+@pytest.mark.parametrize("pausing", [False, True])
+def test_tab_missing_pause_keeps_its_unsaved_text_for_copying(repo, spec, browser_page, pausing):
+    expect = pytest.importorskip("playwright.sync_api").expect
+    store, review = saved_review(repo, spec, live=True)
+    web = LocalWeb(store)
+    web.start()
+    try:
+        page = browser_page
+        url = web.url(review.id)
+        poll = hold_requests(page, url + "api/discussion?*")
+        page.goto(url)
+        expect(page.locator("#save-state")).to_have_text("Сохранено")
+        pending_poll = poll(0)
+        if pausing:
+            page.evaluate("delete document.body.dataset.held")
+            save = hold_requests(page, url + "api/reader")
+        else:
+            page.route(url + "api/reader", lambda route: route.abort())
+        code = page.locator("#source")
+        code.get_by_role("button", name="Обсудить строку 2, Стало").click()
+        text = "Только в этой вкладке\n<сохранить как текст>"
+        code.get_by_role("textbox").fill(text)
+        if pausing:
+            pending_save = save(0)
+            page.get_by_label("Действия ревью").click()
+            page.locator("#pause").click()
+            expect(code.get_by_role("textbox")).to_be_disabled()
+        else:
+            expect(page.locator("#save-state")).to_contain_text("Не сохранено")
+
+        # A different tab paused before the pending poll reached the server.
+        review.submit(Submission(outcome="paused"))
+        pending_poll.continue_()
+        expect(page.locator("#session-mode")).to_have_text("Закрыто")
+        expect(page.locator("#submit")).to_be_disabled()
+        code.get_by_role("button", name="Обсудить строку 3, Стало").click()
+        expect(code.get_by_role("textbox")).to_have_count(0)
+        panel = page.locator("#closed-tab")
+        expect(panel).to_contain_text(f"Продолжи ревью {review.id}")
+        panel.locator("summary").click()
+        if pausing:
+            pending_save.continue_()
+            expect(page.locator("#save-state")).to_contain_text("Не сохранено")
+            expect(panel.locator("pre")).to_be_visible()
+        expect(panel).to_contain_text("logic.py · Стало · стр. 2")
+        assert panel.locator("pre").text_content() == text
+        assert store.resume(review.id).discussion.reader["drafts"] == []
+    finally:
+        web.close()
+        store.close()

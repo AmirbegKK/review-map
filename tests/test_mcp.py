@@ -2,7 +2,9 @@ import asyncio
 import json
 import os
 import sys
+from contextlib import asynccontextmanager
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 import pytest
@@ -15,13 +17,33 @@ def open_http(url, **kwargs):
         return json.load(response)
 
 
+def worker(job, name, data=None, **query):
+    url = job[name + "_url"]
+    if query:
+        url += "?" + urlencode(query)
+    return open_http(
+        url,
+        data=json.dumps(data).encode() if data is not None else None,
+        headers={"Content-Type": "application/json", "X-Review-Key": job["worker_key"]},
+    )
+
+
+def collect(job):
+    material = worker(job, "map")
+    receipts = [material["receipt"]]
+    for item in material["snapshot"]["changes"]:
+        receipts.append(worker(job, "diff", path=item["path"])["receipt"])
+    return {"receipts": receipts, "checked_points": list(material["points"])}
+
+
 async def tool(session, name, args):
     result = await session.call_tool(name, args)
     assert not result.isError, result.content
     return result.structuredContent
 
 
-async def run_review(repo, spec, interactions, author=None):
+@asynccontextmanager
+async def server(repo):
     env = {key: os.environ[key] for key in ("PATH", "HOME", "REVIEW_MAP_HOME") if key in os.environ}
     params = StdioServerParameters(
         command=sys.executable,
@@ -30,6 +52,11 @@ async def run_review(repo, spec, interactions, author=None):
     )
     async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
         await session.initialize()
+        yield session
+
+
+async def run_review(repo, spec, interactions, author=None):
+    async with server(repo) as session:
         prepared = await tool(session, "prepare_review", {})
         opened = await tool(
             session,

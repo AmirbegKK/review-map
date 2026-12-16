@@ -6,7 +6,6 @@ import re
 from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import InitVar, dataclass, field, replace
-from pathlib import Path
 from threading import Event, Lock
 from typing import TYPE_CHECKING, Annotated, Literal, Self
 from uuid import uuid4
@@ -15,9 +14,10 @@ from pydantic import Field, StringConstraints, model_validator
 
 from .anchors import Anchor, Input
 from .checks import ReviewCheck
+from .coverage import evidence
 from .discussion import MAX_COMMENTS, Discussion
 from .integrity import MapBinding, point_digest
-from .snapshot import MAX_CAPTURE_BYTES, ReviewError, Snapshot
+from .snapshot import MAX_CAPTURE_BYTES, Git, ReviewError, Snapshot
 
 if TYPE_CHECKING:
     from .storage import History, Journal
@@ -210,7 +210,6 @@ class Review:
 
     def __post_init__(self, expected_sha256: str | None) -> None:
         self.discussion = Discussion(self._save)
-        self.check = ReviewCheck(self._save)
         if expected_sha256 is not None and expected_sha256 != self.snapshot.ref.sha256:
             raise ReviewError("Снимок изменился после подготовки. Составьте карту заново.")
         saved = self.spec.binding
@@ -220,6 +219,7 @@ class Review:
             if saved and saved.snapshot != self.snapshot.ref:
                 raise saved.snapshot.stale(str(exc)) from exc
             raise
+        self.check = ReviewCheck(self.snapshot, self.points.keys(), self._save, self.result.done)
         if saved is not None or expected_sha256 is not None:
             current = MapBinding(
                 snapshot=self.snapshot.ref,
@@ -268,7 +268,7 @@ class Review:
                 source = context.get(anchor.path) or self.snapshot.source(*key)
                 if anchor.path not in self.snapshot.changes and anchor.path not in context:
                     context_bytes += source.size
-                    if self.snapshot.git is not None and context_bytes > MAX_CAPTURE_BYTES:
+                    if not self.snapshot.resumed and context_bytes > MAX_CAPTURE_BYTES:
                         raise ReviewError(
                             "Unchanged map context exceeds 8 MiB; cite fewer unchanged files."
                         )
@@ -313,12 +313,16 @@ class Review:
             self.points[point.id] = ResolvedPoint(
                 point, lines, change.status if change else "unchanged", comparison, symbol_notes
             )
-        if context:
+        # A lookup by snapshot ID can include the context of other open maps.
+        if context or self.snapshot.context:
             self.snapshot = replace(self.snapshot, context=context)
 
-    def reading_material(self) -> dict:
+    def _overview(self) -> dict:
         # For changed files with some mapped lines we don't claim that the entire file was reviewed.
         anchored = {point.point.focus.path for point in self.points.values()}
+        snapshot = self.snapshot.summary()
+        for item in snapshot["changes"]:
+            item["has_points"] = item["path"] in anchored
         return {
             "id": self.id,
             "version": self.spec.version,
@@ -326,28 +330,33 @@ class Review:
             "title": self.spec.title,
             "summary": self.spec.summary.model_dump() if self.spec.summary else None,
             "route": self.spec.route,
+            "snapshot": snapshot,
+        }
+
+    def check_input(self) -> dict:
+        anchors = []
+        points = {}
+        for point in self.spec.points:
+            points[point.id] = point.model_dump(mode="json", exclude={"id"}, exclude_none=True)
+            anchors.append(point.focus)
+            anchors.extend(note.declaration for note in point.symbol_notes if note.declaration)
+        return {**self._overview(), "points": points, "evidence": evidence(self.snapshot, anchors)}
+
+    def reading_material(self) -> dict:
+        return {
+            **self._overview(),
             "points": {pid: point.as_dict() for pid, point in self.points.items()},
-            "snapshot": {
-                **self.snapshot.summary(),
-                "changes": [
-                    {"path": path, "status": change.status, "has_points": path in anchored}
-                    for path, change in self.snapshot.changes.items()
-                ],
-            },
         }
 
     def as_dict(self) -> dict:
+        discussion = self.discussion.read(with_reader=True)
         return {
             **self.reading_material(),
-            "discussion": {
-                **self.discussion.read(with_reader=True),
-                "live": self.live,
-                "limit": MAX_COMMENTS,
-            },
+            "discussion": {**discussion, "live": self.live, "limit": MAX_COMMENTS},
             "check": self.check.read(),
-            "finished": self.result.done(),
+            "finished": discussion["finished"],
             "saved": self.journal is not None,
-            "resumed": self.snapshot.git is None,
+            "resumed": self.snapshot.resumed,
         }
 
     def detail(self, pid: str, view: str) -> dict:
@@ -478,7 +487,8 @@ class Review:
             "snapshot_id": self.snapshot.id,
             "comments": enriched,
         }
-        result = self.discussion.finish(result, submission.revision)
+        with self.check.finishing() as report:
+            result = self.discussion.finish({**result, "check": report}, submission.revision)
         if submission.outcome == "paused":
             self.release()
         return result
@@ -505,14 +515,13 @@ class Store:
 
     def snapshot(self, sid: str) -> Snapshot:
         with self.lock:
-            item = self.snapshots.get(sid)
-            if item:
-                return item
             matches = [r.snapshot for r in self.reviews.values() if r.snapshot.id == sid]
+            if prepared := self.snapshots.get(sid):
+                matches.insert(0, prepared)
         if not matches:
             raise ReviewError("Unknown snapshot. Prepare a new snapshot before opening a map.")
-        # Two maps of one capture can cite different unchanged files.
-        if len(matches) == 1 or matches[0].git:
+        # Prefer saved sources over a new Git lookup, even while the capture is cached.
+        if len(matches) == 1:
             return matches[0]
         context = {path: src for s in matches for path, src in s.context.items()}
         return replace(matches[0], context=context)
@@ -521,7 +530,7 @@ class Store:
         self, sid: str, spec: MapSpec, *, live: bool = False, expected_sha256: str | None = None
     ) -> Review:
         snapshot = self.snapshot(sid)
-        if snapshot.git is None:
+        if snapshot.resumed:
             raise ReviewError("Prepare a fresh snapshot to open a different map.")
         item = Review(snapshot, spec, live=live, expected_sha256=expected_sha256)
         self.register(item)
@@ -535,11 +544,11 @@ class Store:
 
         self._admit(item.id, create)
 
-    def resume(self, rid: str, *, live: bool = False, repo: Path | None = None) -> Review:
+    def resume(self, rid: str, *, live: bool = False, git: Git | None = None) -> Review:
         history = self.history
         if not history:
             raise ReviewError("History is unavailable.")
-        return self._admit(rid, lambda: history.resume(rid, live=live, repo=repo))
+        return self._admit(rid, lambda: history.resume(rid, live=live, git=git))
 
     def _admit(self, rid: str, load: Callable[[], Review]) -> Review:
         # Serialize openings, but keep HTTP lookups available during disk I/O.

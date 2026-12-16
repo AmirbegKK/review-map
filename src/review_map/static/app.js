@@ -11,6 +11,7 @@ let map;
 let current;
 let notes;
 let journal;
+let finishCheck;
 let archived = false;
 let nextEntry = 1;
 let busy = false;
@@ -65,6 +66,9 @@ function feedbackState() {
   $("send-drafts").disabled = disabled;
   $("send-drafts").textContent = `Отправить черновики · ${count}`;
   $("submit").textContent = archived ? "Закрыть просмотр" : map.finished ? "Ревью закрыто" : "Завершить ревью";
+  if (!map.finished && ["running", "stalled"].includes(map.check?.status)) {
+    $("submit").textContent = map.check.previous ? "Завершить без нового отчёта" : "Завершить без отчёта";
+  }
   $("submit").disabled = archived ? busy : disabled || count > 0;
   $("submit").title = count ? "Сначала отправь или удали черновики" : "";
   $("cancel").disabled = disabled;
@@ -340,6 +344,19 @@ async function showDiff(path, focus) {
       });
     }
     $("dialog-title").textContent = path;
+    const change = map.snapshot.changes.find((item) => item.path === path);
+    const mode = $("dialog-mode");
+    mode.hidden = true;
+    if (change?.old_mode && change.new_mode && change.old_mode !== change.new_mode) {
+      const regular = [change.old_mode, change.new_mode].every((m) => m === "100644" || m === "100755");
+      const label = !regular ? "Изменился тип файла"
+        : change.new_mode === "100755" ? "Добавлено право на запуск" : "Снято право на запуск";
+      mode.textContent = `${label} · ${change.old_mode} → ${change.new_mode}`;
+      mode.hidden = false;
+    } else if (change?.status !== "modified" && [change?.old_mode, change?.new_mode].includes("100755")) {
+      mode.textContent = "Исполняемый файл · 100755";
+      mode.hidden = false;
+    }
     $("dialog-code").dataset.notePath = path;
     $("dialog-code").dataset.point = map.points[current.pid].focus.path === path ? current.pid : "";
     $("raw-patch").open = false;
@@ -767,7 +784,7 @@ function restore(state, initial = false) {
     if (scope === "source" || scope.startsWith("test-code-")) notes.active.delete(scope);
   }
   if (past?.selection && notes?.drafts.has(past.selection.key)) notes.active.set("source", past.selection);
-  notice(map.finished ? "Ревью завершено." : "");
+  if (initial || !map.finished) notice(map.finished ? "Ревью завершено." : "");
   setSummary(past?.summaryOpen ?? (state.depth === 0 && !smallScreen.matches));
   render(!initial);
   for (const c of past?.cases || []) {
@@ -839,8 +856,7 @@ async function submitOutcome(outcome) {
   const body = JSON.stringify({outcome, comments: [], revision: journal?.revision});
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      await request("submit", {method: "POST", headers: {"Content-Type": "application/json"}, body});
-      return true;
+      return await request("submit", {method: "POST", headers: {"Content-Type": "application/json"}, body});
     } catch (error) {
       // The viewer may already have exited after accepting the outcome. Retry the
       // same receipt once, then keep the saved page read-only if still uncertain.
@@ -868,21 +884,28 @@ async function submit(outcome) {
       return;
     }
     if (notes) {
-      notes.finishing = true;
+      notes.finishing = "saving";
       notes.refresh();
       await journal.flush();
+      // Until our POST starts, any closure came from another tab.
+      if (notes.finished) return;
+      notes.finishing = "submitting";
     }
     const confirmed = await submitOutcome(outcome);
     map.finished = true;
+    finishCheck?.(confirmed?.check);
     if (notes) { notes.finished = true; notes.drafts.clear(); notes.refresh(); }
     notice(!confirmed ? `Результат не подтверждён. Обновите страницу или проверьте ревью по ID ${map.id}.`
       : outcome === "paused" ? `Ревью сохранено. Попросите агента: «Продолжи ревью ${map.id}».`
-      : outcome === "cancelled" ? "Ревью отменено." : "Ревью завершено.");
+      : outcome === "cancelled" ? "Ревью отменено."
+      : confirmed.check?.status === "interrupted" ? "Ревью завершено. Независимая проверка была прервана."
+      : "Ревью завершено.");
   } catch (error) {
-    notice(error.message);
+    if (map.saved && notes?.finishing && notes.finished) showClosedTab();
+    else notice(error.message);
   } finally {
     busy = false;
-    if (notes?.finishing) { notes.finishing = false; notes.refresh(); }
+    if (notes?.finishing) { notes.finishing = null; notes.refresh(); }
     feedbackState();
   }
 }
@@ -903,7 +926,14 @@ async function init() {
     }
     if (map.discussion && typeof LineNotes !== "undefined") {
       if (!map.finished) journal = new ReaderJournal(map.id, map.discussion.reader);
-      notes = new LineNotes(map.discussion, () => { feedbackState(); journal?.change(); }, () => journal.flush());
+      notes = new LineNotes(map.discussion, (update) => {
+        feedbackState();
+        if (update?.finished) {
+          finishCheck?.(update.check);
+          if (map.saved && notes.finishing !== "submitting") showClosedTab();
+        }
+        journal?.change();
+      }, () => journal.flush());
     }
     $("map-title").textContent = map.title;
     document.title = `${map.title} · Review Map`;
@@ -949,7 +979,7 @@ async function init() {
       window.addEventListener("pagehide", () => journal.change());
     }
     document.body.inert = diffDialog.inert = false;
-    watchReviewCheck(map.check, map.discussion?.live);
+    finishCheck = watchReviewCheck(map.check, map.discussion?.live);
     if (notes) notes.watch();
     else notice("Карта открыта старым сервером. Открой новое ревью, чтобы комментировать строки.");
   } catch (error) {
@@ -957,6 +987,26 @@ async function init() {
     $("layout").hidden = true;
     $("submit").disabled = $("cancel").disabled = $("pause").disabled = $("send-drafts").disabled = true;
     notice(`Не удалось открыть ревью: ${error.message}`);
+  }
+}
+
+function showClosedTab() {
+  const panel = $("closed-tab");
+  if (!panel.hidden) return;
+  panel.hidden = false;
+  panel.textContent = `В этой вкладке ревью закрыто. Попросите агента: «Продолжи ревью ${map.id}».`;
+  // The server may not have received this tab's latest text. Keep it copyable
+  // even when the expired link can no longer load the associated patch.
+  const drafts = notes.unsent;
+  if (drafts.length) {
+    const copy = element("details");
+    copy.append(element("summary", `Скопируйте черновики этой вкладки перед закрытием · ${drafts.length}`));
+    for (const draft of drafts) {
+      copy.append(element("strong", `${draft.anchor.path} · ${notes.label(draft.anchor)}`), element("pre", draft.text));
+    }
+    panel.append(copy);
+    if (diffDialog.open) diffDialog.close();
+    panel.scrollIntoView({block: "center"});
   }
 }
 
